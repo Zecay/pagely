@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Document1 - Pagely</title>
+  </head>
+  <body>
+    <div id="app">
+      <header id="titlebar" data-tauri-drag-region>
+        <div class="tb-left" data-tauri-drag-region>
+          <span id="app-mark" class="app-mark"></span>
+          <div id="qat" class="qat"></div>
+        </div>
+        <div id="doc-title" class="tb-title" data-tauri-drag-region>Document1 - Pagely</div>
+        <div class="tb-ctrl">
+          <button id="win-min" type="button" title="Minimize"></button>
+          <button id="win-max" type="button" title="Maximize"></button>
+          <button id="win-close" type="button" title="Close"></button>
+        </div>
+      </header>
+      <nav id="tabs" role="tablist"></nav>
+      <section id="ribbon"></section>
+      <div id="workspace">
+        <aside id="sidebar" hidden>
+          <div class="side-head">Navigation</div>
+          <div id="outline-list"></div>
+        </aside>
+        <main id="canvas"></main>
+        <div id="findbar" hidden></div>
+      </div>
+      <footer id="statusbar"></footer>
+    </div>
+    <div id="backstage" hidden></div>
+    <div id="print-area"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
