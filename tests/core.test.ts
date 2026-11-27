@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect } from 'vitest';
-import { unzipSync, strFromU8 } from 'fflate';
+import { unzipSync, zipSync, strFromU8 } from 'fflate';
 import { sanitizeHtml, textToHtml } from '../src/core/sanitize';
 import { writeDocx, readDocx, fontSizePt } from '../src/core/docx';
 import { toMarkdown, markdownToHtml, toPlainText } from '../src/core/textfmt';
@@ -73,7 +73,7 @@ describe('docx', () => {
     expect(doc).toContain('w:val="FF0000"');
     expect(doc).toContain('<w:sz w:val="28"/>');
     expect(doc).toContain('<w:hyperlink');
-    expect(doc).toContain('<w:pageBreakBefore/>');
+    expect(doc).toContain('<w:br w:type="page"/>');
     expect(doc).toContain('<w:gridSpan w:val="2"/>');
     expect(doc).toContain('w:fill="FFFF00"');
     expect(doc).toContain('<w:jc w:val="center"/>');
@@ -171,5 +171,45 @@ describe('page setup and native format', () => {
     expect(parsePagely(serializePagely(f))).toEqual(f);
     expect(() => parsePagely('{"app":"other"}')).toThrow();
     expect(() => parsePagely('nope')).toThrow();
+  });
+});
+
+describe('compatibility with Google Docs and Word', () => {
+  it('Google Docs clipboard: wrapper <b> is not bold, styles kept', () => {
+    const gd = '<meta charset="utf-8"><b style="font-weight:normal;" id="docs-internal-guid-1234"><p dir="ltr" style="line-height:1.38;margin-top:0pt;margin-bottom:0pt;"><span style="font-size:11pt;font-family:Arial,sans-serif;color:#000000;background-color:transparent;font-weight:700;font-style:normal;text-decoration:none;vertical-align:baseline;white-space:pre-wrap;">Bold</span><span style="font-size:11pt;font-family:Arial,sans-serif;font-weight:400;font-style:italic;">ital</span></p><ul style="margin-top:0;margin-bottom:0;"><li dir="ltr" style="list-style-type:disc;font-size:11pt;"><p dir="ltr" style="line-height:1.38;margin-top:0pt;margin-bottom:0pt;"><span>item</span></p></li></ul></b>';
+    const d = root(gd);
+    expect(d.querySelector('b')).toBeNull();
+    expect(d.firstElementChild?.tagName).toBe('P');
+    expect(d.innerHTML).toContain('font-weight: 700');
+    expect(d.innerHTML).toContain('font-style: italic');
+    expect(d.innerHTML).not.toContain('transparent');
+    expect(d.querySelector('ul li')?.textContent).toBe('item');
+    const x = unzipSync(writeDocx(d, defaultPage()));
+    const xml = strFromU8(x['word/document.xml']);
+    expect(xml).toMatch(/<w:b\/>[\s\S]*Bold/);
+    expect(xml).toContain('w:ascii="Arial"');
+  });
+  it('Word clipboard: list paragraphs become nested lists, markers dropped', () => {
+    const w = '<p class=MsoListParagraphCxSpFirst style="text-indent:-.25in;mso-list:l0 level1 lfo1"><![if !supportLists]><span style="font-family:Symbol;mso-fareast-font-family:Symbol"><span style="mso-list:Ignore">·<span style="font:7.0pt \'Times New Roman\'">&nbsp;&nbsp;</span></span></span><![endif]>One</p>' +
+      '<p class=MsoListParagraphCxSpMiddle style="margin-left:1.0in;mso-list:l0 level2 lfo1"><span style="mso-list:Ignore">o<span>&nbsp;</span></span>Sub</p>' +
+      '<p class=MsoNormal>Text<o:p></o:p></p>' +
+      '<p class=MsoListParagraph style="mso-list:l1 level1 lfo2"><span style="mso-list:Ignore">1.<span>&nbsp;</span></span>Num</p>';
+    const d = root(w);
+    expect(d.querySelector('ul > li')?.firstChild?.textContent).toBe('One');
+    expect(d.querySelector('ul li ul li')?.textContent).toBe('Sub');
+    expect(d.querySelector('ol li')?.textContent).toBe('Num');
+    expect(d.textContent).not.toContain('·');
+    expect(d.querySelectorAll('p').length).toBe(1);
+  });
+  it('Google Docs .docx: default Arial font becomes the body font', () => {
+    // build a minimal Google-style docx by patching our own output's styles
+    const bytes = writeDocx(root('<p>Hello</p><ul><li>a</li></ul>'), defaultPage());
+    const files = unzipSync(bytes);
+    let st = strFromU8(files['word/styles.xml']);
+    st = st.replace('<w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Calibri"/><w:sz w:val="22"/><w:szCs w:val="22"/>', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/><w:sz w:val="22"/><w:szCs w:val="22"/>');
+    files['word/styles.xml'] = new TextEncoder().encode(st);
+    const d = root(readDocx(zipSync(files)).html);
+    expect((d.querySelector('p') as HTMLElement).style.fontFamily).toContain('Arial');
+    expect((d.querySelector('li') as HTMLElement).style.fontFamily).toContain('Arial');
   });
 });

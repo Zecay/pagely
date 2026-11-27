@@ -8,6 +8,9 @@ import { type PageSetup, defaultPage, normalizePage, serializePagely, parsePagel
 import { readDocx, writeDocx, headerFooterText } from '../core/docx';
 import { toPlainText, toMarkdown, markdownToHtml, toHtmlDocument } from '../core/textfmt';
 import { textToHtml } from '../core/sanitize';
+import { type Look, loadLook, saveLook, applyCss, isDark, preset, clone, palette, mix, loadImage } from './theme';
+import { Wallpaper } from './wallpaper';
+import { openThemes } from './appearance';
 
 type Format = 'pagely' | 'docx' | 'txt' | 'md' | 'html';
 
@@ -57,6 +60,10 @@ export class App {
   private dirtySinceAutosave = false;
   private untitledCount = 1;
   private findState: { ranges: Range[]; idx: number } = { ranges: [], idx: -1 };
+  look: Look = loadLook();
+  private wallpaper = new Wallpaper();
+  private lookTimer = 0;
+  private otherMode: { light?: Look; dark?: Look } = {};
 
   constructor() {
     this.ed = new Editor(this.el.canvas, defaultPage());
@@ -74,9 +81,16 @@ export class App {
     this.ed.onSelection = () => this.scheduleUi();
     this.ed.onLayout = () => this.updateStatus();
     this.tabs = this.buildTabs();
-    this.applyTheme(localStorage.getItem('pagely.theme') === 'dark');
+    this.setLook(this.look);
     this.el.side.hidden = localStorage.getItem('pagely.outline') !== '1';
     this.renderTabs();
+    // the ribbon scrolls sideways with the mouse wheel when the window is narrow
+    this.el.ribbon.addEventListener('wheel', (e) => {
+      if (this.el.ribbon.scrollWidth > this.el.ribbon.clientWidth && Math.abs(e.deltaY) > Math.abs(e.deltaX) && !(e.target as HTMLElement).closest('.styles-gal')) {
+        this.el.ribbon.scrollLeft += e.deltaY;
+        e.preventDefault();
+      }
+    }, { passive: false });
     this.buildStatus();
     this.bindKeys();
     this.bindContextMenu();
@@ -84,7 +98,11 @@ export class App {
     this.updateTitle();
     this.renderOutline();
     void this.initWindow();
-    this.autosaveTimer = window.setInterval(() => void this.autosave(), 8000);
+    this.autosaveTimer = window.setInterval(() => void this.autosave(), 3000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) void this.autosave();
+    });
+    window.addEventListener('pagehide', () => void this.autosave());
     setTimeout(() => this.ed.focus(), 50);
   }
 
@@ -100,6 +118,7 @@ export class App {
       b.addEventListener('mousedown', (e) => e.preventDefault());
       b.addEventListener('click', () => {
         this.activeTab = t.id;
+        document.getElementById('app')!.classList.remove('no-ribbon');
         this.renderTabs();
       });
       this.el.tabs.append(b);
@@ -311,7 +330,8 @@ export class App {
           label: 'Appearance',
           rows: 'big',
           ctls: [
-            bigBtn('dark', 'Dark Mode', 'Switch between light and dark interface', () => this.applyTheme(document.documentElement.dataset.theme !== 'dark'), { active: () => document.documentElement.dataset.theme === 'dark' }),
+            bigBtn('styles', 'Themes', 'Themes, colors and animated backgrounds', () => openThemes(this)),
+            bigBtn('dark', 'Dark Mode', 'Switch between light and dark interface', () => this.setDark(!isDark(this.look)), { active: () => isDark(this.look) }),
             bigBtn('focus', 'Focus', 'Hide the ribbon (Ctrl+F1)', () => this.toggleRibbon()),
           ],
         },
@@ -539,7 +559,8 @@ export class App {
     const mt = cmIn(p.mt), mb = cmIn(p.mb), ml = cmIn(p.ml), mr = cmIn(p.mr);
     const orient = h('select', { class: 'txt' }, h('option', { value: 'p', selected: !p.landscape }, 'Portrait'), h('option', { value: 'l', selected: p.landscape }, 'Landscape'));
     const size = h('select', { class: 'txt' }, ...(['A4', 'Letter', 'Legal', 'A5', 'Custom'] as PageSizeName[]).map((s) => h('option', { value: s, selected: p.size === s }, s === 'Custom' ? 'Custom size' : `${s} (${SIZES[s as keyof typeof SIZES][2]})`)));
-    const pw = cmIn(p.width), ph = cmIn(p.height);
+    const shown = pageDims(p);
+    const pw = cmIn(shown.w), ph = cmIn(shown.h);
     const customRow = h('div', { class: 'form' }, h('label', {}, 'Width (cm):', pw), h('label', {}, 'Height (cm):', ph));
     const syncCustom = () => {
       customRow.hidden = size.value !== 'Custom';
@@ -586,12 +607,15 @@ export class App {
           onClick: () => {
             const num = (i: HTMLInputElement, d: number) => (Number.isFinite(parseFloat(i.value)) ? cmToPx(Math.max(0, parseFloat(i.value))) : d);
             const sz = size.value as PageSizeName;
+            // custom width/height are the page as shown; stored portrait plus an orientation flag
+            const cw = num(pw, shown.w);
+            const ch = num(ph, shown.h);
             const next: PageSetup = normalizePage({
               ...p,
               size: sz,
-              width: sz === 'Custom' ? num(pw, p.width) : SIZES[sz as keyof typeof SIZES][0],
-              height: sz === 'Custom' ? num(ph, p.height) : SIZES[sz as keyof typeof SIZES][1],
-              landscape: orient.value === 'l',
+              width: sz === 'Custom' ? Math.min(cw, ch) : SIZES[sz as keyof typeof SIZES][0],
+              height: sz === 'Custom' ? Math.max(cw, ch) : SIZES[sz as keyof typeof SIZES][1],
+              landscape: sz === 'Custom' ? cw > ch : orient.value === 'l',
               mt: num(mt, p.mt),
               mb: num(mb, p.mb),
               ml: num(ml, p.ml),
@@ -628,7 +652,7 @@ export class App {
       ['Ctrl+Shift+C', 'Word count'],
       ['Ctrl+Shift+V', 'Paste as plain text'],
       ['Ctrl+Wheel / Ctrl+0', 'Zoom, reset zoom'],
-      ['Ctrl+F1', 'Show or hide the ribbon'],
+      ['Ctrl+F1 / Esc', 'Focus mode on / off (hides the ribbon)'],
     ];
     const content = h('table', { class: 'wc keys' }, ...rows.map(([k, v]) => h('tr', {}, h('td', { class: 'kbd' }, k), h('td', {}, v))));
     openDialog({ title: 'Keyboard Shortcuts', content, width: 440, buttons: [{ label: 'Close', primary: true }] });
@@ -850,6 +874,14 @@ export class App {
         this.closeBackstage();
         return;
       }
+      if (e.key === 'Escape' && !this.el.findBar.hidden) {
+        this.closeFind();
+        return;
+      }
+      if (e.key === 'Escape' && document.getElementById('app')!.classList.contains('no-ribbon')) {
+        this.toggleRibbon();
+        return;
+      }
       if (e.key === 'F12') {
         e.preventDefault();
         void this.saveAs();
@@ -960,15 +992,39 @@ export class App {
     // force the browser to re-check
     const html = this.ed.root.innerHTML;
     const sel = this.ed.saveSel();
-    this.ed.root.innerHTML = html;
+    this.ed.setHtml(html, false);
     this.ed.restoreSel(sel);
     this.scheduleUi();
   }
 
-  private applyTheme(dark: boolean): void {
-    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-    localStorage.setItem('pagely.theme', dark ? 'dark' : 'light');
+  /** Applies a look to the whole app and saves it shortly after. */
+  setLook(l: Look): void {
+    this.look = l;
+    applyCss(l);
+    this.wallpaper.apply(l, l.wall.mode === 'image' ? loadImage() : null);
     this.scheduleUi();
+    clearTimeout(this.lookTimer);
+    this.lookTimer = window.setTimeout(() => saveLook(this.look), 250);
+  }
+
+  /** Light/dark switch that keeps the accent and backdrop, and restores the look it left when flipped back. */
+  setDark(dark: boolean): void {
+    if (dark === isDark(this.look)) return;
+    this.otherMode[dark ? 'light' : 'dark'] = clone(this.look);
+    let next = this.otherMode[dark ? 'dark' : 'light'];
+    if (!next) {
+      const cur = this.look;
+      if (cur.id === 'classic' || cur.id === 'dark') next = preset(dark ? 'dark' : 'classic');
+      else {
+        next = clone(cur);
+        next.id = 'custom';
+        next.name = 'Custom';
+        next.c = palette(cur.c.accent, dark, 0.09);
+        next.barGrad.to = cur.barGrad.on ? cur.barGrad.to : mix(next.c.bar, '#000000', 0.25);
+        next.ribbonGrad.to = mix(next.c.ribbon, cur.c.accent, 0.12);
+      }
+    }
+    this.setLook(next);
   }
 
   // ================================================================ context menu
@@ -1274,6 +1330,7 @@ export class App {
       ['saveas', 'Save As', 'saveAs', () => void this.saveAs()],
       ['export', 'Export', 'exportDoc', () => this.bsExport(main)],
       ['print', 'Print', 'print', () => this.print()],
+      ['themes', 'Themes', 'styles', () => openThemes(this)],
       ['keys', 'Shortcuts', 'info', () => this.shortcutsDialog()],
     ];
     const buttons: HTMLElement[] = [];
@@ -1334,7 +1391,7 @@ export class App {
           if (!(await this.confirmDiscard())) return;
           this.closeBackstage();
           this.untitledCount++;
-          this.loadContent(html, defaultPage(), { name: name.replace(' ', '') + this.untitledCount, path: null, format: 'pagely', dirty: true });
+          this.loadContent(html, defaultPage(), { name: `${name} ${this.untitledCount}`, path: null, format: 'pagely', dirty: true });
         })();
       });
       row.append(b);

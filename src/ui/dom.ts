@@ -25,6 +25,14 @@ export function h<K extends keyof HTMLElementTagNameMap>(
   return el;
 }
 
+/** Clicks inside menus must not move the document selection (inputs still get focus). */
+function keepSelection(el: HTMLElement): void {
+  el.addEventListener('mousedown', (e) => {
+    const t = e.target as HTMLElement;
+    if (!(t instanceof HTMLInputElement || t instanceof HTMLSelectElement || t instanceof HTMLTextAreaElement)) e.preventDefault();
+  });
+}
+
 export function clear(el: HTMLElement): void {
   while (el.firstChild) el.removeChild(el.firstChild);
 }
@@ -70,6 +78,7 @@ function escHandler(e: KeyboardEvent) {
 function buildMenu(items: MenuItem[], depth: number): HTMLElement {
   const el = h('div', { class: 'menu', role: 'menu' });
   el.addEventListener('contextmenu', (e) => e.preventDefault());
+  keepSelection(el);
   for (const it of items) {
     if (it.sep) {
       el.append(h('div', { class: 'menu-sep' }));
@@ -162,6 +171,7 @@ export function showMenuBelow(anchor: HTMLElement, items: MenuItem[]): void {
 export function showPopup(anchor: HTMLElement, content: HTMLElement): void {
   closeMenus();
   const el = h('div', { class: 'menu popup' }, content);
+  keepSelection(el);
   (el as any)._depth = 0;
   document.body.append(el);
   const r = anchor.getBoundingClientRect();

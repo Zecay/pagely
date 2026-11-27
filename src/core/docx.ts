@@ -153,7 +153,7 @@ function inheritRun(el: Element, p: RunProps): RunProps {
     if (st.verticalAlign === 'super') q.va = 'superscript';
     if (st.verticalAlign === 'sub') q.va = 'subscript';
     if (st.color) q.color = cssColorToHex(st.color) ?? q.color;
-    if (st.backgroundColor) {
+    if (st.backgroundColor && !/^(P|LI|TD|TH|H[1-4]|BLOCKQUOTE|PRE)$/.test(t)) {
       const c = cssColorToHex(st.backgroundColor);
       if (c) q.shd = c;
     }
@@ -208,7 +208,7 @@ function inlineXml(node: Node, p: RunProps, ctx: WriteCtx): string {
   let out = '';
   for (let n = node.firstChild; n; n = n.nextSibling) {
     if (n.nodeType === 3) {
-      out += textRun((n as Text).data.replace(/ /g, ' ').replace(/[\r\n]+/g, p.code ? '\n' : ' '), p);
+      out += textRun((n as Text).data.replace(/ /g, ' ').replace(/\r\n?/g, '\n'), p); // newlines show as line breaks in the editor (pre-wrap), so they are breaks in Word too
       continue;
     }
     if (n.nodeType !== 1) continue;
@@ -319,8 +319,13 @@ function listXml(list: HTMLElement, level: number, ctx: WriteCtx, numId: number 
   }
   let out = '';
   for (const li of Array.from(list.children)) {
+    if (li.tagName === 'UL' || li.tagName === 'OL') {
+      // a list directly inside a list (browser indent) is one level deeper
+      out += listXml(li as HTMLElement, level + 1, ctx, li.tagName === 'UL' ? ctx.bulletNum || null : null, pbBefore);
+      continue;
+    }
     if (li.tagName !== 'LI') continue;
-    const runs = inlineXml(li, {}, ctx);
+    const runs = inlineXml(li, inheritRun(li, {}), ctx);
     out += `<w:p>${paraPropsXml(li as HTMLElement, { style: 'ListParagraph', num: [ordered ? id : ctx.bulletNum, Math.min(8, level)], pageBreakBefore: pbBefore.v })}${runs}</w:p>`;
     pbBefore.v = false;
     for (const sub of Array.from(li.children)) {
@@ -366,7 +371,7 @@ function tableXml(t: HTMLTableElement, ctx: WriteCtx, textW: number): string {
       if (rs > 1) pending[g] = { left: rs - 1, span };
       const bg = cssColorToHex(c.style.backgroundColor || '');
       const head = c.tagName === 'TH';
-      const runs = inlineXml(c, head ? { b: true } : {}, ctx);
+      const runs = inlineXml(c, inheritRun(c, head ? { b: true } : {}), ctx);
       // nested lists inside cells become plain paragraphs
       let extra = '';
       for (const l of Array.from(c.querySelectorAll(':scope > ul, :scope > ol'))) extra += listXml(l as HTMLElement, 0, ctx, null, { v: false });
@@ -395,7 +400,9 @@ export function headerFooterText(page: PageSetup): { header: string; headerAlign
   let footer = page.footer;
   let headerAlign: 'left' | 'center' | 'right' = 'center';
   let footerAlign: 'left' | 'center' | 'right' = 'center';
-  if (page.pageNumbers === 'top-right') {
+  if (/\{page\}/.test(header + footer)) {
+    /* the text already contains the page number */
+  } else if (page.pageNumbers === 'top-right') {
     header = header ? `${header}    {page}` : '{page}';
     headerAlign = header === '{page}' ? 'right' : 'center';
   } else if (page.pageNumbers === 'bottom-center') footer = footer ? `${footer}    {page}` : '{page}';
@@ -470,7 +477,7 @@ export function writeDocx(root: HTMLElement, page: PageSetup): Uint8Array {
       }
       continue;
     }
-    body += `<w:p>${paraPropsXml(el, { style, pageBreakBefore: pb.v })}${inlineXml(el, {}, ctx)}</w:p>`;
+    body += `<w:p>${paraPropsXml(el, { style, pageBreakBefore: pb.v })}${inlineXml(el, inheritRun(el, {}), ctx)}</w:p>`;
     pb.v = false;
   }
   if (pb.v) body += '<w:p><w:r><w:br w:type="page"/></w:r></w:p>';
@@ -539,6 +546,7 @@ interface ReadCtx {
   numFmt: (numId: string, ilvl: number) => { ordered: boolean; fmt: string; start: number };
   styleKind: Record<string, string>; // styleId -> tag hint
   styleRun: Record<string, XNode | undefined>; // character-ish run props of paragraph styles (bold etc.)
+  baseCss: string[]; // document default font/size when they differ from Pagely's (Calibri 11)
 }
 
 function runCss(rpr: XNode | undefined): { css: string[]; tags: string[] } {
@@ -781,6 +789,7 @@ function blocksHtml(nodes: XNode[], ctx: ReadCtx, inCell = false): string {
     const out: ParaOut = { html: '', pageBreakAfter: false, pageBreakBefore: onOff(child(ppr, 'pageBreakBefore')) };
     const inner = paraInline(n, ctx, out, ctx.styleRun[styleId]);
     const css = paraStyleAttr(ppr);
+    if (!kind || kind === 'quote') css.push(...ctx.baseCss);
     const styleAttr = css.length ? ` style="${escHtml(css.join('; '))}"` : '';
     if (out.pageBreakBefore && !inCell) {
       closeAll();
@@ -792,6 +801,7 @@ function blocksHtml(nodes: XNode[], ctx: ReadCtx, inCell = false): string {
       const lvl = Math.min(8, Number(attr(child(numPr, 'ilvl'), 'val')) || 0);
       const f = ctx.numFmt(numId, lvl);
       const tag: 'ul' | 'ol' = f.ordered ? 'ol' : 'ul';
+      const liStyle = ctx.baseCss.length ? ` style="${escHtml(ctx.baseCss.join('; '))}"` : '';
       closeTo(lvl);
       const top = stack[stack.length - 1];
       if (top && top.lvl === lvl && (top.tag !== tag || (tag === 'ol' && top.numId !== numId && lvl === 0))) {
@@ -804,8 +814,8 @@ function blocksHtml(nodes: XNode[], ctx: ReadCtx, inCell = false): string {
         // deeper levels open inside the current <li>
         html += `<${tag}${ls}${st}>`;
         stack.push({ tag, lvl, numId });
-        html += `<li>${inner || '<br>'}`;
-      } else html += `</li><li>${inner || '<br>'}`;
+        html += `<li${liStyle}>${inner || '<br>'}`;
+      } else html += `</li><li${liStyle}>${inner || '<br>'}`;
       if (out.pageBreakAfter) {
         closeAll();
         html += '<hr class="pb">';
@@ -893,6 +903,7 @@ export function readDocx(bytes: Uint8Array): { html: string; page: PageSetup } {
 
   // styles: map styleId -> kind via name / outline level, following basedOn
   const styleKind: Record<string, string> = {};
+  const baseCss: string[] = [];
   const styleRun: Record<string, XNode | undefined> = {};
   const stylesXml = text(base + 'styles.xml');
   if (stylesXml) {
@@ -916,6 +927,16 @@ export function readDocx(bytes: Uint8Array): { html: string; page: PageSetup } {
       styleKind[id] = kindOf(s);
       styleRun[id] = undefined;
     }
+    // body text font: docDefaults, overridden by the default paragraph style (Google Docs uses Arial 11)
+    const root = parseXml(stylesXml);
+    const defR = child(child(child(root, 'docDefaults'), 'rPrDefault'), 'rPr');
+    const normal = styles.find((s) => attr(s, 'type') === 'paragraph' && (s.attrs['w:default'] === '1' || s.attrs['w:default'] === 'true'));
+    const normR = child(normal, 'rPr');
+    const fontOf = (r: XNode | undefined) => attr(child(r, 'rFonts'), 'ascii') ?? attr(child(r, 'rFonts'), 'hAnsi');
+    const font = fontOf(normR) ?? fontOf(defR);
+    const sz = Number(attr(child(normR, 'sz'), 'val') ?? attr(child(defR, 'sz'), 'val')) / 2;
+    if (font && !/^calibri$/i.test(font) && !/[;{}<>"']/.test(font)) baseCss.push(`font-family: '${font}'`);
+    if (sz > 0 && sz !== 11) baseCss.push(`font-size: ${sz}pt`);
   }
 
   // numbering
@@ -936,7 +957,7 @@ export function readDocx(bytes: Uint8Array): { html: string; page: PageSetup } {
     return { ordered: fmt !== 'bullet' && fmt !== 'none', fmt: FMT[fmt] ?? 'decimal', start: Number.isFinite(start) && start > 0 ? start : 1 };
   };
 
-  const ctx: ReadCtx = { files, rels, numFmt, styleKind, styleRun };
+  const ctx: ReadCtx = { files, rels, numFmt, styleKind, styleRun, baseCss };
   const docRoot = parseXml(docXml);
   const body = child(docRoot, 'body');
   const html = blocksHtml(body?.children ?? [], ctx);

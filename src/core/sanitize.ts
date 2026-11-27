@@ -16,15 +16,50 @@ const LIST_STYLES = new Set(['disc', 'circle', 'square', 'decimal', 'lower-alpha
 
 export const MAX_IMAGE_CHARS = 30_000_000;
 
+/** Splits a style attribute into declarations (semicolons inside parentheses or quotes are kept). */
+function declarations(style: string): [string, string][] {
+  const out: [string, string][] = [];
+  let depth = 0;
+  let q = '';
+  let cur = '';
+  const push = () => {
+    const i = cur.indexOf(':');
+    if (i > 0) out.push([cur.slice(0, i).trim().toLowerCase(), cur.slice(i + 1).trim()]);
+    cur = '';
+  };
+  for (const ch of style) {
+    if (q) {
+      if (ch === q) q = '';
+    } else if (ch === '"' || ch === "'") q = ch;
+    else if (ch === '(') depth++;
+    else if (ch === ')') depth = Math.max(0, depth - 1);
+    else if (ch === ';' && !depth) {
+      push();
+      continue;
+    }
+    cur += ch;
+  }
+  push();
+  return out.slice(0, 200);
+}
+
+let scratch: HTMLElement | null = null;
+
 function cleanStyle(el: HTMLElement, tag: string): string {
-  const src = el.style;
+  // each declaration is checked on its own so one bad value does not drop the rest
+  scratch ??= document.createElement('span');
+  const src = scratch.style;
   const out: string[] = [];
-  for (let i = 0; i < src.length; i++) {
-    const prop = src[i];
-    let p = prop;
+  let tdRaw = '';
+  for (const [name, raw] of declarations(el.getAttribute('style') ?? '')) {
+    let p = name;
     if (p === 'background') p = 'background-color';
+    if (p === 'text-decoration') tdRaw = raw;
     if (!STYLE_PROPS.has(p)) continue;
-    let v = src.getPropertyValue(prop).trim();
+    if (name === 'background' && /url\(|gradient/i.test(raw)) continue;
+    src.cssText = '';
+    src.setProperty(p, name === 'background' ? raw.split(/\s+/).find((x) => /^(#|rgb|hsl|[a-z]+$)/i.test(x)) ?? '' : raw);
+    let v = src.getPropertyValue(p).trim();
     if (!v || /url\(|expression|javascript:|var\(|calc\(|[<>]/i.test(v)) continue;
     if (p === 'width' || p === 'height') {
       if (tag !== 'IMG' && tag !== 'TD' && tag !== 'TH' && tag !== 'TABLE') continue;
@@ -44,7 +79,7 @@ function cleanStyle(el: HTMLElement, tag: string): string {
     out.push(`${p}: ${v}`);
   }
   // text-decoration shorthand from older sources
-  const td = src.getPropertyValue('text-decoration');
+  const td = tdRaw;
   if (td && !out.some((s) => s.startsWith('text-decoration-line'))) {
     const parts = ['underline', 'line-through'].filter((k) => td.includes(k));
     if (parts.length) out.push(`text-decoration-line: ${parts.join(' ')}`);
@@ -80,9 +115,25 @@ function cleanChildren(src: Node, dst: Node, doc: Document, depth: number): void
     const el = n as HTMLElement;
     let tag = el.tagName.toUpperCase();
     if (DROP.has(tag)) continue;
-    if (el.getAttribute('style')?.replace(/\s/g, '').includes('display:none')) continue;
+    const rawStyle = (el.getAttribute('style') ?? '').replace(/\s/g, '').toLowerCase();
+    if (rawStyle.includes('display:none')) continue;
+    // Word's HTML: list markers are spans with mso-list:Ignore (the real list is rebuilt below)
+    if (rawStyle.includes('mso-list:ignore')) continue;
     if (tag === 'DIV' && !hasBlockChild(el)) tag = 'P';
     tag = RENAME[tag] ?? tag;
+    // Google Docs wraps the whole clipboard in <b style="font-weight:normal">
+    if ((tag === 'B' || tag === 'STRONG') && /font-weight:(normal|[1-5]00)/.test(rawStyle)) tag = 'SPAN';
+    // Word list paragraphs (<p class="MsoListParagraph" style="mso-list:l0 level2 lfo1">) become list items
+    if (tag === 'P' && /mso-list:l\d+/.test(rawStyle)) {
+      const lvl = Number(/level(\d+)/.exec(rawStyle)?.[1] ?? 1);
+      const marker = el.querySelector('[style*="mso-list"]')?.textContent?.replace(/ /g, ' ').trim() ?? '';
+      const ordered = /^[(\[]?[0-9a-zA-Z]{1,4}[.)\]]$/.test(marker);
+      const li = doc.createElement('li');
+      li.setAttribute('data-mso', `${Math.min(9, Math.max(1, lvl))}:${ordered ? 'ol' : 'ul'}`);
+      cleanChildren(el, li, doc, depth + 1);
+      dst.appendChild(li);
+      continue;
+    }
     if (UNWRAP.has(tag) || (!BLOCK.has(tag) && !INLINE.has(tag) && !['LI', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'TD', 'TH'].includes(tag))) {
       cleanChildren(el, dst, doc, depth + 1);
       continue;
@@ -172,6 +223,7 @@ function normalize(root: HTMLElement, doc: Document): void {
     }
   };
   lift(root);
+  buildWordLists(root, doc);
   // 2) wrap top-level inline runs in <p>
   let run: Node[] = [];
   const flush = (before: Node | null) => {
@@ -247,6 +299,40 @@ function normalize(root: HTMLElement, doc: Document): void {
   for (const el of Array.from(root.querySelectorAll('span, b, strong, i, em, u, s, sub, sup, a, code')).reverse()) {
     if (!el.childNodes.length) el.remove();
     else if (el.tagName === 'SPAN' && !el.getAttribute('style')) el.replaceWith(...Array.from(el.childNodes));
+  }
+}
+
+/** Groups consecutive Word list paragraphs (li[data-mso="level:kind"]) into nested lists. */
+function buildWordLists(root: HTMLElement, doc: Document): void {
+  let stack: { lvl: number; list: HTMLElement }[] = [];
+  for (const n of Array.from(root.childNodes)) {
+    const mso = n.nodeType === 1 ? (n as Element).getAttribute('data-mso') : null;
+    if (!mso) {
+      if (n.nodeType === 3 && !(n as Text).data.trim() && stack.length) {
+        n.remove();
+        continue;
+      }
+      stack = [];
+      continue;
+    }
+    const li = n as HTMLElement;
+    li.removeAttribute('data-mso');
+    const [l, kind] = mso.split(':');
+    const lvl = Number(l);
+    while (stack.length && stack[stack.length - 1].lvl > lvl) stack.pop();
+    let top = stack[stack.length - 1];
+    if (top && top.lvl === lvl && top.list.tagName.toLowerCase() !== kind) {
+      stack.pop();
+      top = stack[stack.length - 1];
+    }
+    if (!top || top.lvl < lvl) {
+      const list = doc.createElement(kind);
+      if (top && top.list.lastElementChild) top.list.lastElementChild.appendChild(list);
+      else root.insertBefore(list, li);
+      stack.push({ lvl, list });
+      top = stack[stack.length - 1];
+    }
+    top.list.appendChild(li);
   }
 }
 

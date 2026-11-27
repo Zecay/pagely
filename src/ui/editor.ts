@@ -101,6 +101,7 @@ export class Editor {
   // ================================================================ content
 
   setHtml(html: string, clean = true): void {
+    this.lastSel = null;
     const safe = clean ? sanitizeHtml(html) : html;
     this.root.innerHTML = safe || '<p><br></p>';
     this.ensureContent();
@@ -137,6 +138,70 @@ export class Editor {
         moved = true;
       }
     }
+    // Chromium's indent puts a list directly inside a list: move it into the previous item
+    for (const l of Array.from(r.querySelectorAll(':scope ul > ul, :scope ul > ol, :scope ol > ul, :scope ol > ol, ul > ul, ul > ol, ol > ul, ol > ol'))) {
+      const prev = l.previousElementSibling;
+      if (prev && prev.tagName === 'LI') prev.append(l);
+      else {
+        const li = document.createElement('li');
+        l.before(li);
+        li.append(l);
+      }
+      moved = true;
+    }
+    // loose text or inline elements directly in a list go into a list item (Chromium's list commands can hang on them)
+    for (const list of Array.from(r.querySelectorAll('ul, ol'))) {
+      let li: HTMLElement | null = null;
+      for (const c of Array.from(list.childNodes)) {
+        if (c.nodeType === 1 && /^(LI|UL|OL)$/.test((c as Element).tagName)) {
+          li = null;
+          continue;
+        }
+        if (c.nodeType === 3 && !(c as Text).data.trim() && !li) {
+          c.remove();
+          continue;
+        }
+        if (!li) {
+          li = document.createElement('li');
+          list.insertBefore(li, c);
+        }
+        li.append(c);
+        moved = true;
+      }
+      if (!list.firstChild) list.remove();
+    }
+    // block content that ended up inside a paragraph, heading or quote (browser edits) is lifted out after it
+    for (const blk of Array.from(r.querySelectorAll(':scope > :is(p, h1, h2, h3, h4, blockquote, pre) :is(p, h1, h2, h3, h4, ul, ol, table, blockquote, pre, hr)'))) {
+      if (!blk.isConnected) continue;
+      const host = this.topOf(blk)!;
+      if (!host || host === blk) continue;
+      host.after(blk);
+      if (!host.textContent && !host.querySelector('img')) host.remove();
+      moved = true;
+    }
+    // tables, rules and page breaks inside list items move after the list
+    for (const blk of Array.from(r.querySelectorAll(':scope :is(ul, ol) :is(table, hr)'))) {
+      const host = this.topOf(blk);
+      if (!host || host === blk) continue;
+      const li = blk.closest('li');
+      host.after(blk);
+      if (li && !li.textContent && !li.querySelector('img, ul, ol')) li.innerHTML = '<br>';
+      moved = true;
+    }
+    // paragraphs inside list items and table cells become lines of that item / cell
+    for (const p of Array.from(r.querySelectorAll(':scope :is(li, td, th) > :is(p, h1, h2, h3, h4, blockquote, pre)'))) {
+      const prev = p.previousSibling;
+      const frag = document.createDocumentFragment();
+      if (prev && !(prev.nodeType === 1 && /^(BR|UL|OL)$/.test((prev as Element).tagName)) && (prev.textContent || prev.nodeType === 1)) frag.append(document.createElement('br'));
+      while (p.firstChild) frag.append(p.firstChild);
+      if (frag.lastChild && (frag.lastChild as Element).tagName === 'BR' && p.nextSibling && !(p.nextSibling.nodeType === 1 && /^(UL|OL)$/.test((p.nextSibling as Element).tagName))) {
+        /* keep the break: separates from the next line */
+      } else if (frag.lastChild && (frag.lastChild as Element).tagName === 'BR' && frag.childNodes.length > 1) frag.lastChild.remove();
+      p.replaceWith(frag);
+      moved = true;
+    }
+    const only = r.children.length === 1 ? r.firstElementChild : null;
+    r.classList.toggle('is-empty', !!only && only.tagName === 'P' && !only.className && !only.textContent && !only.querySelector('img'));
     // wrapping moves the node holding the caret; put the caret back where it was
     if (moved && keep && keep[0]?.isConnected && keep[2]?.isConnected) {
       try {
@@ -165,8 +230,16 @@ export class Editor {
   }
 
   /** Ensures the selection is inside the document; puts the caret at the start otherwise. */
+  private lastSel: [number, number] | null = null;
+
   ensureSelection(): Range {
     let r = this.range();
+    if (!r && this.lastSel) {
+      // focus moved to a ribbon box or menu: go back to where the user was
+      this.focus();
+      this.restoreSel(this.lastSel);
+      r = this.range();
+    }
     if (!r) {
       this.focus();
       r = document.createRange();
@@ -386,6 +459,47 @@ export class Editor {
     this.changed();
   }
 
+  autoFormat = true;
+
+  /** Docs/Word-style shortcuts typed at the start of a paragraph: "- " "* " "1. " "# " "> ", and "--" to a dash. */
+  private autoformat(): void {
+    const r = this.range();
+    if (!r || !r.collapsed) return;
+    const b = this.blockOf(r.startContainer);
+    if (!b) return;
+    const lead = document.createRange();
+    lead.setStart(b, 0);
+    lead.setEnd(r.startContainer, r.startOffset);
+    const pre = lead.toString().replace(/ /g, ' ');
+    if (pre.endsWith('-- ') && r.startContainer.nodeType === 3 && r.startOffset >= 3) {
+      const dash = document.createRange();
+      dash.setStart(r.startContainer, r.startOffset - 3);
+      dash.setEnd(r.startContainer, r.startOffset);
+      if (dash.toString().replace(/ /g, ' ') === '-- ') {
+        getSelection()!.removeAllRanges();
+        getSelection()!.addRange(dash);
+        document.execCommand('insertText', false, '— ');
+      }
+      return;
+    }
+    if (b.parentNode !== this.root || b.tagName !== 'P' || b.className || pre.length > 6) return;
+    const m = /^(?:([-*•])|(\d{1,4})[.)]|(#{1,4})|(>)) $/.exec(pre);
+    if (!m) return;
+    this.checkpoint();
+    lead.deleteContents();
+    if (!b.textContent && !b.querySelector('img')) b.innerHTML = '<br>';
+    this.caretIn(b, true);
+    if (m[3] || m[4]) this.caretIn(this.retag(b, m[3] ? 'h' + m[3].length : 'blockquote'), true);
+    else {
+      document.execCommand(m[1] ? 'insertUnorderedList' : 'insertOrderedList');
+      const n = Number(m[2]);
+      const ol = m[2] ? this.range()?.startContainer : null;
+      const list = ol ? (ol.nodeType === 1 ? (ol as Element) : ol.parentElement)?.closest('ol') : null;
+      if (list && n > 1) list.setAttribute('start', String(n));
+    }
+    this.changed();
+  }
+
   private changed(): void {
     this.ensureContent();
     this.scheduleLayout();
@@ -414,8 +528,10 @@ export class Editor {
       this.lastTypeTime = now;
       this.lastInputType = kind;
     });
-    r.addEventListener('input', () => {
+    r.addEventListener('input', (e) => {
       this.hideImgBox();
+      // run after the event: editing commands are refused while another one is still dispatching
+      if ((e as InputEvent).inputType === 'insertText' && (e as InputEvent).data?.endsWith(' ') && this.autoFormat) queueMicrotask(() => this.autoformat());
       this.changed();
     });
     r.addEventListener('paste', (e) => this.onPaste(e));
@@ -438,7 +554,10 @@ export class Editor {
       }
     });
     document.addEventListener('selectionchange', () => {
-      if (this.range()) this.onSelection();
+      if (this.range()) {
+        this.lastSel = this.saveSel();
+        this.onSelection();
+      }
     });
     this.scroller.addEventListener(
       'wheel',
@@ -524,11 +643,16 @@ export class Editor {
       this.insertPageBreak();
       return;
     }
+    if (e.key === 'Enter' && !e.ctrlKey && this.cell()) {
+      e.preventDefault();
+      this.edit(() => document.execCommand('insertLineBreak'));
+      return;
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       // Enter at the end of a heading continues with a normal paragraph
       const r = this.range();
       const b = r && r.collapsed ? this.blockOf(r.startContainer) : null;
-      if (b && (/^H[1-4]$/.test(b.tagName) || b.classList.contains('title') || b.classList.contains('subtitle')) && b.parentNode === this.root && this.atEndOf(b, r!)) {
+      if (b && (/^H[1-4]$/.test(b.tagName) || b.tagName === 'BLOCKQUOTE' || b.classList.contains('title') || b.classList.contains('subtitle')) && b.parentNode === this.root && this.atEndOf(b, r!)) {
         e.preventDefault();
         this.edit(() => {
           const p = document.createElement('p');
@@ -619,6 +743,15 @@ export class Editor {
       img.onerror = res;
       img.src = url;
     });
+    if (!img.naturalWidth) return;
+    // Word cannot show WebP or BMP pictures: store those as PNG
+    if (/^data:image\/(webp|bmp)/i.test(url)) {
+      const cv = document.createElement('canvas');
+      cv.width = img.naturalWidth;
+      cv.height = img.naturalHeight;
+      cv.getContext('2d')!.drawImage(img, 0, 0);
+      url = cv.toDataURL('image/png');
+    }
     const maxW = pageDims(this.page).w - this.page.ml - this.page.mr;
     let w = img.naturalWidth || 300;
     let h = img.naturalHeight || 200;
@@ -649,7 +782,9 @@ export class Editor {
       const r = this.range()!;
       const inCell = !!(r.startContainer.nodeType === 1 ? (r.startContainer as Element) : r.startContainer.parentElement)?.closest('td, th, li');
       if (only) document.execCommand('insertHTML', false, tmp.firstElementChild!.innerHTML);
-      else if (inCell) {
+      else if (!inCell) {
+        this.insertBlocksNow(safe);
+      } else if (inCell) {
         // block content inside cells or list items is flattened into lines
         const flat = Array.from(tmp.children).map((c) => (c.tagName === 'TABLE' || c.tagName === 'UL' || c.tagName === 'OL' ? c.textContent ?? '' : c.innerHTML)).join('<br>');
         document.execCommand('insertHTML', false, flat);
@@ -671,9 +806,14 @@ export class Editor {
     this.insertBlocks('<hr>');
   }
 
-  /** Inserts block HTML after the current top-level block (splitting is left to the browser for paragraphs). */
+  /** Inserts block HTML at the caret as one undo step, splitting the current paragraph. */
   insertBlocks(html: string): void {
-    this.edit(() => {
+    this.edit(() => this.insertBlocksNow(html));
+    this.caretIntoView();
+  }
+
+  private insertBlocksNow(html: string): void {
+    {
       const r = this.ensureSelection();
       let top = this.topOf(r.startContainer);
       const tmp = document.createElement('div');
@@ -694,9 +834,8 @@ export class Editor {
         if (!top.textContent && !top.querySelector('img')) top.innerHTML = '<br>';
         const emptyFirst = top.innerHTML === '<br>';
         top.after(...nodes, second);
-        if (emptyFirst && nodes[0] && (nodes[0] as Element).tagName === 'TABLE') top.remove();
+        if (emptyFirst && nodes[0] && nodes[0].nodeType === 1 && (nodes[0] as Element).tagName !== 'HR') top.remove();
         this.caretIn(second, true);
-        top = second;
         return;
       } else top.after(...nodes);
       const after = nodes[nodes.length - 1] as HTMLElement;
@@ -707,8 +846,7 @@ export class Editor {
         after.after(next);
       }
       this.caretIn(next, true);
-    });
-    this.caretIntoView();
+    }
   }
 
   insertTable(rows: number, cols: number): void {
@@ -1201,7 +1339,14 @@ export class Editor {
 
   state(): FormatState {
     const r = this.range();
-    const el = r ? (r.startContainer.nodeType === 1 ? (r.startContainer as Element) : r.startContainer.parentElement) : null;
+    let startNode: Node | null = r ? r.startContainer : null;
+    if (r && startNode && startNode.nodeType === 1) {
+      // a selection that starts between elements: use the first text inside it
+      const w = document.createTreeWalker(startNode.childNodes[r.startOffset] ?? startNode, NodeFilter.SHOW_TEXT);
+      const t = w.nextNode();
+      if (t && r.intersectsNode(t)) startNode = t;
+    }
+    const el = startNode ? (startNode.nodeType === 1 ? (startNode as Element) : startNode.parentElement) : null;
     const cs = el && this.root.contains(el) ? getComputedStyle(el) : null;
     const q = (c: string) => {
       try {
@@ -1275,8 +1420,8 @@ export class Editor {
   scheduleLayout(now = false): void {
     clearTimeout(this.layoutTimer);
     cancelAnimationFrame(this.layoutRaf);
-    if (now) this.layoutRaf = requestAnimationFrame(() => this.layout());
-    else this.layoutTimer = window.setTimeout(() => (this.layoutRaf = requestAnimationFrame(() => this.layout())), 90);
+    // timers instead of animation frames: frames do not run in hidden windows, which left pages stale
+    this.layoutTimer = window.setTimeout(() => this.layout(), now ? 0 : 90);
   }
 
   /** Measures blocks and pushes the ones crossing a page bottom onto the next page. */
@@ -1381,7 +1526,10 @@ export class Editor {
       const bottom = Math.max(8, p.mb / 2 - 8);
       if (p.header) marks += `<div class="hf" style="top:${top}px;left:${p.ml}px;right:${p.mr}px">${fill(p.header, i)}</div>`;
       if (p.footer) marks += `<div class="hf" style="bottom:${bottom}px;left:${p.ml}px;right:${p.mr}px">${fill(p.footer, i)}</div>`;
-      if (p.pageNumbers === 'bottom-center') marks += `<div class="hf pn" style="bottom:${p.footer ? bottom + 16 : bottom}px;left:0;right:0">${i + 1}</div>`;
+      const hasNum = /\{page\}/.test(p.header + p.footer);
+      if (hasNum) {
+        /* the header or footer text already shows the number */
+      } else if (p.pageNumbers === 'bottom-center') marks += `<div class="hf pn" style="bottom:${p.footer ? bottom + 16 : bottom}px;left:0;right:0">${i + 1}</div>`;
       else if (p.pageNumbers === 'bottom-right') marks += `<div class="hf pn" style="bottom:${p.footer ? bottom + 16 : bottom}px;right:${p.mr}px;text-align:right">${i + 1}</div>`;
       else if (p.pageNumbers === 'top-right') marks += `<div class="hf pn" style="top:${p.header ? top + 16 : top}px;right:${p.mr}px;text-align:right">${i + 1}</div>`;
       html += `<div class="page" style="top:${i * (h + PAGE_GAP)}px;height:${h}px">${marks}</div>`;
