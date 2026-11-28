@@ -7,3 +7,4 @@ src-tauri/gen
 Pagely.exe
 build.log
 .claude/
+pagely-reference/
