@@ -217,7 +217,11 @@ export class Editor {
   }
 
   focus(): void {
-    if (document.activeElement !== this.root) this.root.focus({ preventScroll: true });
+    if (document.activeElement === this.root) return;
+    const had = this.range();
+    this.root.focus({ preventScroll: true });
+    // focusing puts the caret at the start: go back to where the user was before a ribbon box or menu took focus
+    if (!had && this.lastSel) this.restoreSel(this.lastSel);
   }
 
   // ================================================================ selection helpers
@@ -552,6 +556,10 @@ export class Editor {
         if (href.startsWith('#')) return;
         window.open(href, '_blank', 'noopener');
       }
+    });
+    // save the selection when focus leaves (selectionchange can arrive too late)
+    this.root.addEventListener('blur', () => {
+      if (this.range()) this.lastSel = this.saveSel();
     });
     document.addEventListener('selectionchange', () => {
       if (this.range()) {
@@ -897,7 +905,11 @@ export class Editor {
   exec(cmd: string, value?: string): void {
     this.edit(() => {
       this.ensureSelection();
-      document.execCommand('styleWithCSS', false, (cmd !== 'bold' && cmd !== 'italic' && cmd !== 'underline' && cmd !== 'strikeThrough') as any);
+      const tagCmd = /^(bold|italic|underline|strikeThrough|subscript|superscript)$/.test(cmd);
+      document.execCommand('styleWithCSS', false, !tagCmd as any);
+      // sub and sup are exclusive: switching from one to the other removes the first instead of nesting them
+      const other = cmd === 'subscript' ? 'superscript' : cmd === 'superscript' ? 'subscript' : '';
+      if (other && document.queryCommandState(other)) document.execCommand(other);
       document.execCommand(cmd, false, value);
     });
   }
@@ -920,8 +932,12 @@ export class Editor {
         return;
       }
       document.execCommand('styleWithCSS', false, true as any);
-      document.execCommand('fontSize', false, '7');
-      const marks = Array.from(this.root.querySelectorAll<HTMLElement>('font[size="7"], span[style*="xxx-large"]'));
+      // the marker must use the same property, or it would wipe another one (a font change losing the size)
+      const byName = prop === 'font-family';
+      document.execCommand(byName ? 'fontName' : 'fontSize', false, byName ? 'pagely-mark' : '7');
+      const marks = Array.from(
+        this.root.querySelectorAll<HTMLElement>(byName ? 'font[face="pagely-mark"], span[style*="pagely-mark"]' : 'font[size="7"], span[style*="xxx-large"]'),
+      );
       const spans: HTMLElement[] = [];
       for (const m of marks) {
         let span: HTMLElement = m;
@@ -930,7 +946,7 @@ export class Editor {
           while (m.firstChild) span.append(m.firstChild);
           m.replaceWith(span);
         }
-        span.style.removeProperty('font-size');
+        if (!byName) span.style.removeProperty('font-size');
         span.style.setProperty(prop, value);
         // inner spans with the same property would override the new value
         for (const inner of Array.from(span.querySelectorAll<HTMLElement>('span'))) {

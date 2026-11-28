@@ -1501,3 +1501,8 @@ table.keys td.kbd {
   transition: none !important;
   animation: none !important;
 }
+
+/* sub/sup must not grow the line (keeps line spacing even) */
+#doc sub, #doc sup { font-size: 0.75em; line-height: 0; }
+#doc sub { vertical-align: sub; }
+#doc sup { vertical-align: super; }
