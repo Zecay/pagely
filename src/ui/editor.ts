@@ -936,7 +936,7 @@ export class Editor {
       const byName = prop === 'font-family';
       document.execCommand(byName ? 'fontName' : 'fontSize', false, byName ? 'pagely-mark' : '7');
       const marks = Array.from(
-        this.root.querySelectorAll<HTMLElement>(byName ? 'font[face="pagely-mark"], span[style*="pagely-mark"]' : 'font[size="7"], span[style*="xxx-large"]'),
+        this.root.querySelectorAll<HTMLElement>(byName ? 'font[face="pagely-mark"], [style*="pagely-mark"]' : 'font[size="7"], [style*="xxx-large"]'),
       );
       const spans: HTMLElement[] = [];
       for (const m of marks) {
@@ -991,6 +991,88 @@ export class Editor {
 
   setHighlight(c: string | null): void {
     this.exec('hiliteColor', c ?? 'transparent');
+  }
+
+  /** Changes the case of the selected text (Word's Change Case). */
+  changeCase(mode: 'lower' | 'upper' | 'sentence' | 'title' | 'toggle'): void {
+    const r = this.range();
+    if (!r || r.collapsed) return;
+    const sel = this.saveSel();
+    this.edit(() => {
+      const texts: Text[] = [];
+      const w = document.createTreeWalker(r.commonAncestorContainer, NodeFilter.SHOW_TEXT);
+      for (let n = w.nextNode(); n; n = w.nextNode()) if (r.intersectsNode(n)) texts.push(n as Text);
+      if (r.commonAncestorContainer.nodeType === 3) texts.push(r.commonAncestorContainer as Text);
+      let startSentence = true;
+      let startWord = true;
+      for (const t of texts) {
+        const a = t === r.startContainer ? r.startOffset : 0;
+        const b = t === r.endContainer ? r.endOffset : t.data.length;
+        let out = '';
+        for (const ch of t.data.slice(a, b)) {
+          let c = ch;
+          if (mode === 'lower') c = ch.toLowerCase();
+          else if (mode === 'upper') c = ch.toUpperCase();
+          else if (mode === 'toggle') c = ch === ch.toUpperCase() ? ch.toLowerCase() : ch.toUpperCase();
+          else if (mode === 'title') c = startWord ? ch.toUpperCase() : ch.toLowerCase();
+          else c = startSentence && /\p{L}/u.test(ch) ? ch.toUpperCase() : ch.toLowerCase();
+          if (/\p{L}|\d/u.test(ch)) startSentence = startWord = false;
+          if (/\s/.test(ch)) startWord = true;
+          if (/[.!?]/.test(ch)) startSentence = true;
+          out += c;
+        }
+        if (out !== t.data.slice(a, b)) t.replaceData(a, b - a, out);
+      }
+    });
+    this.restoreSel(sel);
+  }
+
+  /** The character formatting at the caret, for the Format Painter. */
+  copyFormat(): { bold: boolean; italic: boolean; underline: boolean; strike: boolean; font: string; size: number; color: string; bg: string | null } {
+    const s = this.state();
+    const r = this.range();
+    const node = r?.startContainer;
+    const el = node ? (node.nodeType === 1 ? (node as Element) : node.parentElement) : null;
+    const cs = el ? getComputedStyle(el) : null;
+    let bg: string | null = null;
+    for (let e = el; e && e !== this.root; e = e.parentElement) {
+      const v = (e as HTMLElement).style?.backgroundColor;
+      if (v && v !== 'transparent') {
+        bg = v;
+        break;
+      }
+    }
+    return { bold: s.bold, italic: s.italic, underline: s.underline, strike: s.strike, font: s.font, size: s.size, color: cs?.color ?? '#1f1f1f', bg };
+  }
+
+  pasteFormat(f: ReturnType<Editor['copyFormat']>): void {
+    const r = this.range();
+    if (!r || r.collapsed) return;
+    this.edit(() => {
+      document.execCommand('removeFormat');
+      document.execCommand('styleWithCSS', false, false as any);
+      if (f.bold) document.execCommand('bold');
+      if (f.italic) document.execCommand('italic');
+      if (f.underline) document.execCommand('underline');
+      if (f.strike) document.execCommand('strikeThrough');
+      document.execCommand('styleWithCSS', false, true as any);
+      document.execCommand('foreColor', false, f.color);
+      if (f.bg) document.execCommand('hiliteColor', false, f.bg);
+    });
+    this.setFont(f.font);
+    this.setFontSize(f.size);
+  }
+
+  /** Headings with the page each one is on, for a table of contents. */
+  headingPages(): { level: number; text: string; page: number }[] {
+    const { h } = pageDims(this.page);
+    const hostTop = this.host.getBoundingClientRect().top;
+    return Array.from(this.root.querySelectorAll<HTMLElement>(':scope > h1, :scope > h2, :scope > h3'))
+      .filter((e) => e.textContent!.trim())
+      .map((e) => {
+        const y = (e.getBoundingClientRect().bottom - hostTop) / this.zoom - 1;
+        return { level: Number(e.tagName[1]), text: e.textContent!.trim(), page: Math.max(1, Math.floor(y / (h + PAGE_GAP)) + 1) };
+      });
   }
 
   clearFormatting(): void {

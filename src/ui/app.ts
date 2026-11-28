@@ -10,7 +10,9 @@ import { toPlainText, toMarkdown, markdownToHtml, toHtmlDocument } from '../core
 import { textToHtml } from '../core/sanitize';
 import { type Look, loadLook, saveLook, applyCss, isDark, preset, clone, palette, mix, loadImage } from './theme';
 import { Wallpaper } from './wallpaper';
-import { openThemes } from './appearance';
+import { Studio } from './studio';
+
+const APP_VERSION = '0.2.0';
 
 type Format = 'pagely' | 'docx' | 'txt' | 'md' | 'html';
 
@@ -61,7 +63,8 @@ export class App {
   private untitledCount = 1;
   private findState: { ranges: Range[]; idx: number } = { ranges: [], idx: -1 };
   look: Look = loadLook();
-  private wallpaper = new Wallpaper();
+  wallpaper = new Wallpaper();
+  studio!: Studio;
   private lookTimer = 0;
   private otherMode: { light?: Look; dark?: Look } = {};
 
@@ -82,6 +85,7 @@ export class App {
     this.ed.onLayout = () => this.updateStatus();
     this.tabs = this.buildTabs();
     this.setLook(this.look);
+    this.studio = new Studio(this);
     this.el.side.hidden = localStorage.getItem('pagely.outline') !== '1';
     this.renderTabs();
     // the ribbon scrolls sideways with the mouse wheel when the window is narrow
@@ -183,13 +187,20 @@ export class App {
             ]), { menu: true }),
             [btn('cut', 'Cut (Ctrl+X)', () => this.clip('cut'))],
             [btn('copy', 'Copy (Ctrl+C)', () => this.clip('copy'))],
+            [btn('painter', 'Format Painter: copy the formatting here, then select text to apply it', () => this.formatPainter(), { active: () => !!this.painter })],
           ],
         },
         {
           label: 'Font',
           rows: 'stack',
           ctls: [
-            [fontCombo, sizeCombo, btn('grow', 'Increase Font Size (Ctrl+])', () => ed.growFont(1)), btn('shrink', 'Decrease Font Size (Ctrl+[)', () => ed.growFont(-1)), btn('clearfmt', 'Clear All Formatting (Ctrl+Space)', () => ed.clearFormatting())],
+            [fontCombo, sizeCombo, btn('grow', 'Increase Font Size (Ctrl+])', () => ed.growFont(1)), btn('shrink', 'Decrease Font Size (Ctrl+[)', () => ed.growFont(-1)), btn('caseChange', 'Change Case', (a) => showMenuBelow(a, [
+              { label: 'Sentence case.', cmd: () => ed.changeCase('sentence') },
+              { label: 'lowercase', cmd: () => ed.changeCase('lower') },
+              { label: 'UPPERCASE', cmd: () => ed.changeCase('upper') },
+              { label: 'Capitalize Each Word', cmd: () => ed.changeCase('title') },
+              { label: 'tOGGLE cASE', cmd: () => ed.changeCase('toggle') },
+            ]), { menu: true }), btn('clearfmt', 'Clear All Formatting (Ctrl+Space)', () => ed.clearFormatting())],
             [
               btn('bold', 'Bold (Ctrl+B)', () => ed.exec('bold'), { active: fresh(() => st.bold) }),
               btn('italic', 'Italic (Ctrl+I)', () => ed.exec('italic'), { active: () => st.italic }),
@@ -242,7 +253,7 @@ export class App {
       id: 'insert',
       label: 'Insert',
       groups: () => [
-        { label: 'Pages', rows: 'big', ctls: [bigBtn('pageBreak', 'Page Break', 'Page Break (Ctrl+Enter)', () => ed.insertPageBreak())] },
+        { label: 'Pages', rows: 'big', ctls: [bigBtn('pageBreak', 'Page Break', 'Page Break (Ctrl+Enter)', () => ed.insertPageBreak()), bigBtn('outline', 'Contents', 'Table of Contents: lists the headings with their page numbers', () => this.insertToc())] },
         { label: 'Tables', rows: 'big', ctls: [bigBtn('table', 'Table', 'Insert Table', (a) => this.tablePicker(a), { menu: true })] },
         { label: 'Illustrations', rows: 'big', ctls: [bigBtn('image', 'Picture', 'Insert a picture from this device', () => void this.pickImage())] },
         { label: 'Links', rows: 'big', ctls: [bigBtn('link', 'Link', 'Insert Link (Ctrl+K)', () => this.linkDialog())] },
@@ -330,7 +341,7 @@ export class App {
           label: 'Appearance',
           rows: 'big',
           ctls: [
-            bigBtn('styles', 'Themes', 'Themes, colors and animated backgrounds', () => openThemes(this)),
+            bigBtn('palette', 'Themes', 'Themes, colors and animated backgrounds', () => this.studio.toggle(), { active: () => this.studio?.isOpen }),
             bigBtn('dark', 'Dark Mode', 'Switch between light and dark interface', () => this.setDark(!isDark(this.look)), { active: () => isDark(this.look) }),
             bigBtn('focus', 'Focus', 'Hide the ribbon (Ctrl+F1)', () => this.toggleRibbon()),
           ],
@@ -870,6 +881,10 @@ export class App {
       const inDoc = this.ed.root.contains(document.activeElement) || document.activeElement === this.ed.root;
       const inDialog = !!document.querySelector('.dlg-backdrop');
       if (inDialog) return;
+      if (e.key === 'Escape' && this.painter) {
+        this.stopPainter();
+        return;
+      }
       if (e.key === 'Escape' && !this.el.backstage.hidden) {
         this.closeBackstage();
         return;
@@ -1007,6 +1022,17 @@ export class App {
     this.lookTimer = window.setTimeout(() => saveLook(this.look), 250);
   }
 
+  applyLookImage(): void {
+    this.wallpaper.apply(this.look, this.look.wall.mode === 'image' ? loadImage() : null);
+  }
+
+  /** The Appearance panel opened or closed: the document area got narrower or wider. */
+  onStudio(open: boolean): void {
+    this.scheduleUi();
+    
+    if (!open) this.ed.focus();
+  }
+
   /** Light/dark switch that keeps the accent and backdrop, and restores the look it left when flipped back. */
   setDark(dark: boolean): void {
     if (dark === isDark(this.look)) return;
@@ -1025,6 +1051,7 @@ export class App {
       }
     }
     this.setLook(next);
+    this.studio?.refresh();
   }
 
   // ================================================================ context menu
@@ -1284,6 +1311,8 @@ export class App {
     let margins = '';
     if (hf.header) margins += `@${pos(hf.headerAlign, true)}{content:${cssStr(hf.header)};font:9pt Calibri,Arial,sans-serif;color:#555}`;
     if (hf.footer) margins += `@${pos(hf.footerAlign, false)}{content:${cssStr(hf.footer)};font:9pt Calibri,Arial,sans-serif;color:#555}`;
+    // claim the other margin boxes so the browser does not add its own date, title and URL there
+    for (const box of ['top-left', 'top-center', 'top-right', 'bottom-left', 'bottom-center', 'bottom-right']) if (!margins.includes('@' + box + '{')) margins += `@${box}{content:""}`;
     let style = document.getElementById('print-style') as HTMLStyleElement | null;
     if (!style) {
       style = document.createElement('style');
@@ -1323,21 +1352,20 @@ export class App {
     back.addEventListener('click', () => this.closeBackstage());
     nav.append(back);
     const sections: [string, string, string, () => void][] = [
-      ['info', 'Home', 'info', () => this.bsHome(main)],
+      ['info', 'Info', 'info', () => this.bsHome(main)],
       ['new', 'New', 'newDoc', () => void this.newDoc()],
       ['open', 'Open', 'open', () => this.bsOpen(main)],
       ['save', 'Save', 'save', () => void this.save()],
       ['saveas', 'Save As', 'saveAs', () => void this.saveAs()],
       ['export', 'Export', 'exportDoc', () => this.bsExport(main)],
       ['print', 'Print', 'print', () => this.print()],
-      ['themes', 'Themes', 'styles', () => openThemes(this)],
-      ['keys', 'Shortcuts', 'info', () => this.shortcutsDialog()],
+      ['options', 'Options', 'window', () => this.bsOptions(main)],
     ];
     const buttons: HTMLElement[] = [];
     for (const [id, label, ic, f] of sections) {
       const b = h('button', { type: 'button', class: 'bs-item' }, h('span', { html: icon(ic, 18) }), label);
       b.addEventListener('click', () => {
-        if (['info', 'open', 'export'].includes(id)) buttons.forEach((x) => x.classList.toggle('on', x === b));
+        if (['info', 'open', 'export', 'options'].includes(id)) buttons.forEach((x) => x.classList.toggle('on', x === b));
         f();
       });
       if (id === section) b.classList.add('on');
@@ -1347,6 +1375,7 @@ export class App {
     bs.append(nav, main);
     if (section === 'open') this.bsOpen(main);
     else if (section === 'export') this.bsExport(main);
+    else if (section === 'options') this.bsOptions(main);
     else this.bsHome(main);
   }
 
@@ -1421,6 +1450,76 @@ export class App {
       item('code', 'Markdown (.md)', 'Headings, lists, links, bold and italic as plain text markup.', () => void this.exportAs('md')),
       item('wordCount', 'Plain Text (.txt)', 'Text only, without formatting.', () => void this.exportAs('txt')),
     );
+  }
+
+  private bsCard(ic: string, title: string, desc: string, f: () => void): HTMLElement {
+    const b = h('button', { type: 'button', class: 'bs-card' }, h('span', { html: icon(ic, 26) }), h('span', {}, h('b', {}, title), h('small', {}, desc)));
+    b.addEventListener('click', f);
+    return b;
+  }
+
+  private bsOptions(main: HTMLElement): void {
+    clear(main);
+    const dark = isDark(this.look);
+    main.append(
+      h('h2', {}, 'Options'),
+      this.bsCard('palette', 'Appearance', 'Themes, colors, gradients, textures and animated backgrounds.', () => {
+        this.closeBackstage();
+        this.studio.show();
+      }),
+      this.bsCard(dark ? 'sun' : 'moon', dark ? 'Switch to the light theme' : 'Switch to the dark theme', 'Change the color scheme of Pagely.', () => {
+        this.setDark(!dark);
+        this.bsOptions(main);
+      }),
+      this.bsCard('keyboard', 'Keyboard shortcuts', 'Every shortcut Pagely understands.', () => this.shortcutsDialog()),
+      this.bsCard('info', 'About Pagely', 'Version and license information.', () => this.aboutDialog()),
+    );
+  }
+
+  painter: ReturnType<Editor['copyFormat']> | null = null;
+
+  /** Format Painter: the next text selection made with the mouse gets this formatting. */
+  private formatPainter(): void {
+    if (this.painter) return this.stopPainter();
+    this.painter = this.ed.copyFormat();
+    this.ed.root.classList.add('painting');
+    const up = () => {
+      setTimeout(() => {
+        const r = this.ed.range();
+        if (!this.painter) return;
+        if (r && !r.collapsed) this.ed.pasteFormat(this.painter);
+        this.stopPainter();
+      });
+    };
+    this.ed.root.addEventListener('mouseup', up, { once: true });
+    this.painterUp = up;
+    this.scheduleUi();
+  }
+  private painterUp: (() => void) | null = null;
+  private stopPainter(): void {
+    this.painter = null;
+    this.ed.root.classList.remove('painting');
+    if (this.painterUp) this.ed.root.removeEventListener('mouseup', this.painterUp);
+    this.painterUp = null;
+    this.scheduleUi();
+  }
+
+  private insertToc(): void {
+    this.ed.layout();
+    const heads = this.ed.headingPages();
+    if (!heads.length) return toast('Add some headings first (Home > Styles > Heading 1, 2 or 3).');
+    const esc = (t: string) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+    const rows = heads.map((x) => `<p style="margin-left:${(x.level - 1) * 24}px">${x.level === 1 ? '<b>' + esc(x.text) + '</b>' : esc(x.text)} · ${x.page}</p>`).join('');
+    this.ed.insertHtml(`<h2>Contents</h2>${rows}<p><br></p>`);
+  }
+
+  private aboutDialog(): void {
+    const content = h('div', { class: 'about' },
+      h('div', { class: 'about-head' }, h('span', { html: appMark(40) }), h('div', {}, h('b', {}, 'Pagely'), h('small', {}, 'Version ' + APP_VERSION))),
+      h('p', {}, 'A fast, lightweight word processor. Opens and saves Word documents (.docx), and works with Google Docs.'),
+      h('p', { class: 'muted' }, 'Free software under the MIT License. Made by Zecay.'),
+    );
+    openDialog({ title: 'About Pagely', content, width: 380, buttons: [{ label: 'Close', primary: true }] });
   }
 
   // ================================================================ window, title, recovery

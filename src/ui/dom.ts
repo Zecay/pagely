@@ -306,8 +306,14 @@ export function openDialog(opts: { title: string; content: HTMLElement; buttons?
   };
   document.addEventListener('keydown', keyHandler, true);
   closeBtn.addEventListener('click', close);
+  // clicking outside the dialog closes it (press and release both outside, so a drag out of a text box does not)
+  let downOutside = false;
   backdrop.addEventListener('mousedown', (e) => {
-    if (e.target === backdrop) dlg.classList.add('shake'), setTimeout(() => dlg.classList.remove('shake'), 300);
+    downOutside = e.target === backdrop;
+  });
+  backdrop.addEventListener('click', (e) => {
+    if (downOutside && e.target === backdrop) close();
+    downOutside = false;
   });
   // focus first input or primary button
   setTimeout(() => {
