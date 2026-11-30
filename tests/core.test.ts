@@ -213,3 +213,20 @@ describe('compatibility with Google Docs and Word', () => {
     expect((d.querySelector('li') as HTMLElement).style.fontFamily).toContain('Arial');
   });
 });
+
+describe('release 0.2.0 fixes', () => {
+  it('keeps list numbering at 1 when no start is given', () => {
+    expect(sanitizeHtml('<ol><li>a</li></ol>')).toBe('<ol><li>a</li></ol>');
+    expect(sanitizeHtml('<ol start="3"><li>a</li></ol>')).toContain('start="3"');
+  });
+  it('round-trips horizontal lines and blank pages through docx', () => {
+    const r = root('<p>a</p><hr><p>b</p><hr class="pb"><hr class="pb"><p>c</p>');
+    const back = root(readDocx(writeDocx(r, defaultPage())).html);
+    expect(Array.from(back.children).map((e) => e.tagName + (e.className ? '.' + e.className : '')).join(',')).toBe('P,HR,P,HR.pb,HR.pb,P');
+  });
+  it('exports lists inside table cells as text', () => {
+    const r = root('<table><tbody><tr><td>x<ol><li>one</li><li>two</li></ol></td></tr></tbody></table>');
+    expect(toPlainText(r)).toContain('1. one');
+    expect(toMarkdown(r)).toContain('two');
+  });
+});

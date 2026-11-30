@@ -178,7 +178,8 @@ function cleanChildren(src: Node, dst: Node, doc: Document, depth: number): void
         if (v > 1 && v < 1000) out.setAttribute(a, String(v));
       }
     } else if (tag === 'OL') {
-      const st = Number(el.getAttribute('start'));
+      const raw = el.getAttribute('start');
+      const st = raw === null || raw.trim() === '' ? 1 : Number(raw);
       if (Number.isInteger(st) && st !== 1 && st > -1e6 && st < 1e6) out.setAttribute('start', String(st));
       const t = el.getAttribute('type');
       const map: Record<string, string> = { a: 'lower-alpha', A: 'upper-alpha', i: 'lower-roman', I: 'upper-roman' };

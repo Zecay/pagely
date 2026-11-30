@@ -33,12 +33,28 @@ function listText(list: Element, depth: number, md: boolean): string[] {
   return out;
 }
 
+/** Text of a table cell on one line, including lists inside the cell. */
+function cellText(cell: Element, md: boolean): string {
+  let s = '';
+  for (let c = cell.firstChild; c; c = c.nextSibling) {
+    const t = c.nodeType === 1 ? (c as Element).tagName : '';
+    if (t === 'UL' || t === 'OL') s += (s ? ' ' : '') + listText(c as Element, 0, md).join(' ').trim() + ' ';
+    else if (t === 'BR') s += ' ';
+    else {
+      const wrap = cell.ownerDocument.createElement('span');
+      wrap.appendChild(c.cloneNode(true));
+      s += md ? inlineMd(wrap) : inlineText(wrap);
+    }
+  }
+  return s.replace(/\s*\n\s*/g, ' ').trim();
+}
+
 export function toPlainText(root: HTMLElement): string {
   const out: string[] = [];
   for (const el of Array.from(root.children)) {
     const t = el.tagName;
     if (t === 'UL' || t === 'OL') out.push(listText(el, 0, false).join('\n'));
-    else if (t === 'TABLE') out.push(Array.from((el as HTMLTableElement).rows).map((r) => Array.from(r.cells).map((c) => inlineText(c).replace(/\n/g, ' ')).join('\t')).join('\n'));
+    else if (t === 'TABLE') out.push(Array.from((el as HTMLTableElement).rows).map((r) => Array.from(r.cells).map((c) => cellText(c, false)).join('\t')).join('\n'));
     else if (t === 'HR') out.push(el.classList.contains('pb') ? '\f' : '----------');
     else if (t === 'PRE') out.push((el.textContent ?? '').replace(/\n$/, ''));
     else out.push(inlineText(el));
@@ -109,7 +125,7 @@ export function toMarkdown(root: HTMLElement): string {
     else if (t === 'PRE') out.push('```\n' + (el.textContent ?? '').replace(/\n$/, '') + '\n```');
     else if (t === 'HR') out.push(el.classList.contains('pb') ? '<div style="page-break-after: always"></div>' : '---');
     else if (t === 'TABLE') {
-      const rows = Array.from((el as HTMLTableElement).rows).map((r) => Array.from(r.cells).map((c) => inlineMd(c).replace(/\|/g, '\\|').replace(/\s*\n\s*/g, ' ')));
+      const rows = Array.from((el as HTMLTableElement).rows).map((r) => Array.from(r.cells).map((c) => cellText(c, true).replace(/\|/g, '\\|')));
       if (!rows.length) continue;
       const cols = Math.max(...rows.map((r) => r.length));
       const line = (r: string[]) => '| ' + Array.from({ length: cols }, (_, i) => r[i] ?? '').join(' | ') + ' |';

@@ -448,8 +448,11 @@ export function writeDocx(root: HTMLElement, page: PageSetup): Uint8Array {
   for (const el of Array.from(root.children) as HTMLElement[]) {
     const t = el.tagName;
     if (t === 'HR') {
-      if (el.classList.contains('pb')) pb.v = true;
-      else {
+      if (el.classList.contains('pb')) {
+        // two breaks in a row (a blank page): the first one needs its own paragraph
+        if (pb.v) body += '<w:p><w:r><w:br w:type="page"/></w:r></w:p>';
+        pb.v = true;
+      } else {
         body += `<w:p><w:pPr>${pb.v ? '<w:pageBreakBefore/>' : ''}<w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="A0A0A0"/></w:pBdr></w:pPr></w:p>`;
         pb.v = false;
       }
@@ -779,7 +782,17 @@ function blocksHtml(nodes: XNode[], ctx: ReadCtx, inCell = false): string {
   for (const n of flat) {
     if (n.tag === 'tbl') {
       closeAll();
-      html += inCell ? '' : tableHtml(n, ctx);
+      if (!inCell) html += tableHtml(n, ctx);
+      else {
+        // Pagely has no nested tables: keep the inner table's text as lines in this cell
+        for (const tr of kids(n, 'tr')) {
+          const line = kids(tr, 'tc')
+            .map((tc) => blocksHtml(tc.children, ctx, true))
+            .filter((s) => s)
+            .join(' ');
+          if (line) html += (html ? '<br>' : '') + line;
+        }
+      }
       continue;
     }
     if (n.tag !== 'p') continue;
@@ -823,6 +836,19 @@ function blocksHtml(nodes: XNode[], ctx: ReadCtx, inCell = false): string {
       continue;
     }
     closeAll();
+    if (!inCell && !inner && !kind) {
+      // a page break alone in a paragraph is just the break
+      if (out.pageBreakAfter) {
+        html += '<hr class="pb">';
+        continue;
+      }
+      // an empty paragraph with only a bottom border is a horizontal line
+      const bdr = child(ppr, 'pBdr');
+      if (bdr && child(bdr, 'bottom') && !child(bdr, 'top') && attr(child(bdr, 'bottom'), 'val') !== 'none' && attr(child(bdr, 'bottom'), 'val') !== 'nil') {
+        html += '<hr>';
+        continue;
+      }
+    }
     let tag = 'p';
     let cls = '';
     if (/^h[1-4]$/.test(kind)) tag = kind;
