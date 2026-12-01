@@ -4,6 +4,8 @@ A lightweight word processor for Windows, in the style of Microsoft Word and Goo
 It is a Tauri 2 app using the system WebView2, so the installer is about 1 MB and the program about 3 MB.
 Sister app of [Sheetly](https://github.com/Zecay/sheetly).
 
+**[Use Pagely in your browser](https://zecay.dev/pagely/)** (nothing to install) · **[Download for Windows](https://zecay.dev/download/pagely/)** · More projects: [zecay.dev](https://zecay.dev)
+
 **Status:** alpha. Please report bugs in [Issues](../../issues).
 
 ![Pagely](docs/screenshots/01-home.png)
