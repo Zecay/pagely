@@ -2,8 +2,10 @@
 import { describe, it, expect } from 'vitest';
 import { unzipSync, zipSync, strFromU8 } from 'fflate';
 import { sanitizeHtml, textToHtml } from '../src/core/sanitize';
-import { writeDocx, readDocx, fontSizePt } from '../src/core/docx';
-import { toMarkdown, markdownToHtml, toPlainText } from '../src/core/textfmt';
+import { writeDocx, readDocx, writeFlatOpc, readFlatOpc, fontSizePt } from '../src/core/docx';
+import { writeOdt } from '../src/core/odt';
+import { writeRtf } from '../src/core/rtf';
+import { toMarkdown, markdownToHtml, toPlainText, toMht } from '../src/core/textfmt';
 import { defaultPage, normalizePage, parsePagely, serializePagely, fitMargins } from '../src/core/page';
 
 const root = (html: string) => {
@@ -228,5 +230,55 @@ describe('release 0.2.0 fixes', () => {
     const r = root('<table><tbody><tr><td>x<ol><li>one</li><li>two</li></ol></td></tr></tbody></table>');
     expect(toPlainText(r)).toContain('1. one');
     expect(toMarkdown(r)).toContain('two');
+  });
+});
+
+describe('more export formats', () => {
+  const sample = () => root('<h1>Title</h1><p style="text-align: center">Hello <b>bold</b> <a href="https://ok.com">link</a> ünï</p><ol start="3"><li>three<ul><li>sub</li></ul></li></ol><table><tbody><tr><td colspan="2">wide</td></tr><tr><td>a</td><td>b</td></tr></tbody></table><hr class="pb"><p>after</p>');
+  const wellFormed = (xml: string) => expect(new DOMParser().parseFromString(xml, 'application/xml').getElementsByTagName('parsererror').length).toBe(0);
+
+  it('writes a .dotx with the template content type that still reads back', () => {
+    const bytes = writeDocx(sample(), defaultPage(), 'dotx');
+    expect(strFromU8(unzipSync(bytes)['[Content_Types].xml'])).toContain('wordprocessingml.template.main+xml');
+    expect(readDocx(bytes).html).toContain('Title');
+  });
+  it('round-trips a Word XML (Flat OPC) document', () => {
+    const xml = strFromU8(writeFlatOpc(sample(), defaultPage()));
+    wellFormed(xml);
+    expect(xml).toContain('progid="Word.Document"');
+    const back = readFlatOpc(xml).html;
+    expect(back).toContain('<h1>Title</h1>');
+    expect(back).toContain('after');
+  });
+  it('writes a valid .odt package', () => {
+    const files = unzipSync(writeOdt(sample(), defaultPage(), 'Doc'));
+    expect(Object.keys(files)[0]).toBe('mimetype');
+    expect(strFromU8(files.mimetype)).toBe('application/vnd.oasis.opendocument.text');
+    for (const f of ['content.xml', 'styles.xml', 'meta.xml', 'META-INF/manifest.xml']) wellFormed(strFromU8(files[f]));
+    const content = strFromU8(files['content.xml']);
+    expect(content).toContain('text:outline-level="1"');
+    expect(content).toContain('table:number-columns-spanned="2"');
+    expect(content).toContain('fo:break-before="page"');
+  });
+  it('writes ASCII-only RTF with balanced braces', () => {
+    const rtf = new TextDecoder().decode(writeRtf(sample(), defaultPage()));
+    expect(rtf.startsWith('{\\rtf1')).toBe(true);
+    expect(/[^\x00-\x7f]/.test(rtf)).toBe(false);
+    expect(rtf).toContain('\\u252?');
+    let depth = 0;
+    for (let i = 0; i < rtf.length; i++) {
+      if (rtf[i] === '\\') i++;
+      else if (rtf[i] === '{') depth++;
+      else if (rtf[i] === '}') depth--;
+      expect(depth).toBeGreaterThanOrEqual(0);
+    }
+    expect(depth).toBe(0);
+  });
+  it('writes an MHT archive with pictures as parts', () => {
+    const r = root('<p>x<img src="data:image/png;base64,iVBORw0KGgo=" width="20"></p>');
+    const mht = new TextDecoder().decode(toMht(r, defaultPage(), 'My doc'));
+    expect(mht).toContain('multipart/related');
+    expect(mht).toContain('Content-Location: file:///C:/Pagely/My_doc_files/image001.png');
+    expect(mht).not.toContain('data:image');
   });
 });

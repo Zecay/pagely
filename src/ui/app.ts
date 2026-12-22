@@ -5,8 +5,10 @@ import { icon, appMark } from './icons';
 import { type Tab, type Ctl, bigBtn, btn, splitBtn, combo, renderRibbon } from './ribbon';
 import * as fs from './fsapi';
 import { type PageSetup, defaultPage, normalizePage, serializePagely, parsePagely, pageDims, SIZES, MARGIN_PRESETS, fitMargins, pxToCm, cmToPx, type PageSizeName } from '../core/page';
-import { readDocx, writeDocx, headerFooterText } from '../core/docx';
-import { toPlainText, toMarkdown, markdownToHtml, toHtmlDocument } from '../core/textfmt';
+import { readDocx, readFlatOpc, writeDocx, writeFlatOpc, headerFooterText } from '../core/docx';
+import { toPlainText, toMarkdown, markdownToHtml, toHtmlDocument, toMht } from '../core/textfmt';
+import { writeOdt } from '../core/odt';
+import { writeRtf } from '../core/rtf';
 import { textToHtml } from '../core/sanitize';
 import { type Look, loadLook, saveLook, applyCss, isDark, preset, clone, palette, mix, loadImage } from './theme';
 import { Wallpaper } from './wallpaper';
@@ -15,6 +17,8 @@ import { Studio } from './studio';
 const APP_VERSION = '0.2.0';
 
 type Format = 'pagely' | 'docx' | 'txt' | 'md' | 'html';
+/** Formats offered under File > Export only (Pagely does not open them, so they never become the document's format). */
+type ExportFormat = Format | 'dotx' | 'odt' | 'rtf' | 'mht' | 'xml';
 
 interface DocState {
   name: string;
@@ -83,6 +87,10 @@ export class App {
     };
     this.ed.onSelection = () => this.scheduleUi();
     this.ed.onLayout = () => this.updateStatus();
+    this.ed.onPageChange = () => {
+      this.markDirty();
+      this.scheduleUi();
+    };
     this.tabs = this.buildTabs();
     this.setLook(this.look);
     this.studio = new Studio(this);
@@ -230,6 +238,8 @@ export class App {
               splitBtn('numbering', 'Numbering', () => ed.toggleList('ol'), (a) => this.listMenu(a, 'ol'), { active: () => st.list === 'ol' }),
               btn('outdent', 'Decrease Indent (Shift+Tab in lists)', () => ed.outdent()),
               btn('indent', 'Increase Indent (Tab in lists)', () => ed.indent()),
+              btn('sort', 'Sort: put the selected paragraphs, list items or table rows in order', () => this.sortDialog()),
+              btn('pilcrow', 'Show/Hide formatting marks (¶)', () => this.toggleMarks(), { active: () => ed.showMarks }),
             ],
             [
               btn('alignLeft', 'Align Left (Ctrl+L)', () => ed.setAlign('left'), { active: () => st.align === 'left' }),
@@ -315,6 +325,34 @@ export class App {
       ],
     };
 
+    const review: Tab = {
+      id: 'review',
+      label: 'Review',
+      groups: () => [
+        {
+          label: 'Proofing',
+          rows: 'big',
+          ctls: [
+            bigBtn('check', 'Spelling', 'Underline misspelled words', () => this.toggleSpell(), { active: () => ed.root.spellcheck }),
+            bigBtn('wordCount', 'Word Count', 'Word Count (Ctrl+Shift+C)', () => this.wordCountDialog()),
+          ],
+        },
+        {
+          label: 'Speech',
+          rows: 'big',
+          ctls: [bigBtn('speak', 'Read Aloud', 'Read the document aloud from the cursor, or the selected text (Ctrl+Alt+Space)', () => this.toggleReadAloud(), { active: () => this.reading })],
+        },
+        {
+          label: 'AutoCorrect',
+          rows: 'stack',
+          ctls: [
+            [btn('quote', 'Replace straight quotes with curly quotes as you type', () => this.setAutoCorrect('quotes', !ed.smartQuotes), { label: 'Smart quotes', active: () => ed.smartQuotes })],
+            [btn('link', 'Turn web addresses into links, and "- ", "1. ", "# " into lists and headings as you type', () => this.setAutoCorrect('format', !ed.autoFormat), { label: 'AutoFormat as you type', active: () => ed.autoFormat })],
+          ],
+        },
+      ],
+    };
+
     const view: Tab = {
       id: 'view',
       label: 'View',
@@ -326,6 +364,7 @@ export class App {
             [btn('outline', 'Navigation pane with the document headings', () => this.toggleOutline(), { label: 'Navigation pane', active: () => !this.el.side.hidden })],
             [btn('check', 'Underline misspelled words', () => this.toggleSpell(), { label: 'Spell check', active: () => ed.root.spellcheck })],
             [btn('wordCount', 'Word Count (Ctrl+Shift+C)', () => this.wordCountDialog(), { label: 'Word count' })],
+            [btn('pilcrow', 'Show/Hide formatting marks (¶)', () => this.toggleMarks(), { label: 'Formatting marks', active: () => ed.showMarks })],
           ],
         },
         {
@@ -334,7 +373,7 @@ export class App {
           ctls: [
             bigBtn('zoomIn', 'Zoom', 'Zoom options', (a) => this.zoomMenu(a), { menu: true }),
             bigBtn('zoom100', '100%', 'Zoom to 100%', () => ed.setZoom(1)),
-            bigBtn('pageWidth', 'Page Width', 'Fit the page width to the window', () => ed.fitWidth()),
+            bigBtn('pageWidth', 'Page Width', 'Fit the page width to the window', () => ed.fitWidth(true)),
           ],
         },
         {
@@ -355,7 +394,7 @@ export class App {
       gs[0].ctls.unshift(first);
       return gs;
     } });
-    return [wrap(home), wrap(insert), wrap(layout), wrap(view)];
+    return [wrap(home), wrap(insert), wrap(layout), wrap(review), wrap(view)];
   }
 
   // ================================================================ menus and pickers
@@ -492,7 +531,7 @@ export class App {
     showMenuBelow(anchor, [
       ...[50, 75, 90, 100, 125, 150, 200].map((z) => ({ label: z + '%', checked: Math.round(this.ed.zoom * 100) === z, cmd: () => this.ed.setZoom(z / 100) })),
       { sep: true },
-      { label: 'Page width', cmd: () => this.ed.fitWidth() },
+      { label: 'Page width', cmd: () => this.ed.fitWidth(true) },
       { label: 'Whole page', cmd: () => this.fitPage() },
     ]);
   }
@@ -558,10 +597,95 @@ export class App {
   }
 
   private wordCountDialog(): void {
-    const s = this.ed.stats();
+    const sel = this.ed.stats(true);
+    // like Word: with text selected, the counts are for the selection
+    const s = sel.words || sel.chars ? sel : this.ed.stats();
     const row = (k: string, v: number) => h('tr', {}, h('td', {}, k), h('td', { class: 'num' }, v.toLocaleString()));
-    const content = h('table', { class: 'wc' }, row('Pages', this.ed.pageCount), row('Words', s.words), row('Characters (no spaces)', s.charsNoSpaces), row('Characters (with spaces)', s.chars), row('Paragraphs', s.paragraphs));
+    const content = h('div', {},
+      sel.words || sel.chars ? h('div', { class: 'hint' }, 'Statistics for the selected text.') : null,
+      h('table', { class: 'wc' }, row('Pages', this.ed.pageCount), row('Words', s.words), row('Characters (no spaces)', s.charsNoSpaces), row('Characters (with spaces)', s.chars), row('Paragraphs', s.paragraphs)));
     openDialog({ title: 'Word Count', content, width: 320, buttons: [{ label: 'Close', primary: true }] });
+  }
+
+  private sortDialog(): void {
+    const ed = this.ed;
+    const kind = ed.cell() ? 'table rows (by the column with the cursor; a header row stays on top)' : ed.state().list ? 'list items (the selected ones, or the whole list)' : 'selected paragraphs';
+    const asc = h('input', { type: 'radio', name: 'sort-dir', checked: true });
+    const desc = h('input', { type: 'radio', name: 'sort-dir' });
+    const saved = ed.saveSel();
+    const content = h('div', { class: 'form col' }, h('div', {}, `Sort the ${kind}.`), h('label', {}, asc, ' Ascending (A to Z, 1 to 9)'), h('label', {}, desc, ' Descending (Z to A, 9 to 1)'));
+    openDialog({
+      title: 'Sort Text',
+      content,
+      width: 380,
+      buttons: [
+        {
+          label: 'OK',
+          primary: true,
+          onClick: () => {
+            ed.focus();
+            ed.restoreSel(saved);
+            if (!ed.sort(desc.checked)) toast('Select two or more paragraphs, or put the cursor in a list or table, to sort.');
+          },
+        },
+        { label: 'Cancel' },
+      ],
+    });
+  }
+
+  private toggleMarks(): void {
+    this.ed.setShowMarks(!this.ed.showMarks);
+    try {
+      localStorage.setItem('pagely.marks', this.ed.showMarks ? '1' : '0');
+    } catch {
+      /* private mode */
+    }
+    this.scheduleUi();
+  }
+
+  private setAutoCorrect(which: 'quotes' | 'format', on: boolean): void {
+    if (which === 'quotes') this.ed.smartQuotes = on;
+    else this.ed.autoFormat = on;
+    try {
+      localStorage.setItem(which === 'quotes' ? 'pagely.smartQuotes' : 'pagely.autoFormat', on ? '1' : '0');
+    } catch {
+      /* private mode */
+    }
+    this.scheduleUi();
+  }
+
+  reading = false;
+
+  /** Word's Read Aloud: speaks block by block with the browser's voices and marks the block being read. */
+  private toggleReadAloud(): void {
+    const synth = window.speechSynthesis;
+    if (!synth) return void toast('Read Aloud needs speech support, which this browser does not have.');
+    if (this.reading) return this.stopReadAloud();
+    const blocks = this.ed.readingBlocks().filter((b) => this.ed.blockText(b));
+    if (!blocks.length) return void toast('There is no text to read.');
+    this.reading = true;
+    this.scheduleUi();
+    let i = 0;
+    const next = () => {
+      if (!this.reading) return;
+      const b = blocks[i++];
+      if (!b || !b.isConnected) return this.stopReadAloud();
+      this.ed.markReading(b);
+      const u = new SpeechSynthesisUtterance(this.ed.blockText(b));
+      u.lang = document.documentElement.lang || navigator.language;
+      u.onend = next;
+      u.onerror = () => this.stopReadAloud();
+      synth.speak(u);
+    };
+    synth.cancel();
+    next();
+  }
+
+  private stopReadAloud(): void {
+    this.reading = false;
+    window.speechSynthesis?.cancel();
+    this.ed.markReading(null);
+    this.scheduleUi();
   }
 
   private pageSetupDialog(tab: 'page' | 'hf'): void {
@@ -661,6 +785,9 @@ export class App {
       ['Ctrl+K', 'Insert link'],
       ['Ctrl+F / Ctrl+H', 'Find, replace'],
       ['Ctrl+Shift+C', 'Word count'],
+      ['Ctrl+G', 'Go to page'],
+      ['Shift+F3', 'Change case (lower, UPPER, Capitalized)'],
+      ['Ctrl+Alt+Space', 'Read aloud, Esc stops'],
       ['Ctrl+Shift+V', 'Paste as plain text'],
       ['Ctrl+Wheel / Ctrl+0', 'Zoom, reset zoom'],
       ['Ctrl+F1 / Esc', 'Focus mode on / off (hides the ribbon)'],
@@ -857,7 +984,8 @@ export class App {
     clearTimeout(this.wordTimer);
     this.wordTimer = window.setTimeout(() => {
       const n = this.ed.stats().words;
-      s.words.textContent = `${n.toLocaleString()} ${n === 1 ? 'word' : 'words'}`;
+      const sel = this.ed.stats(true).words;
+      s.words.textContent = sel ? `${sel.toLocaleString()} of ${n.toLocaleString()} words` : `${n.toLocaleString()} ${n === 1 ? 'word' : 'words'}`;
     }, 250);
     s.zoom.textContent = Math.round(this.ed.zoom * 100) + '%';
     (s.slider as HTMLInputElement).value = String(Math.round(this.ed.zoom * 100));
@@ -881,6 +1009,17 @@ export class App {
       const inDoc = this.ed.root.contains(document.activeElement) || document.activeElement === this.ed.root;
       const inDialog = !!document.querySelector('.dlg-backdrop');
       if (inDialog) return;
+      if (e.key === 'Escape' && this.reading) {
+        this.stopReadAloud();
+        return;
+      }
+      if (e.key === 'F3' && e.shiftKey && !mod && inDoc) {
+        // Word's Shift+F3 cycles lowercase, UPPERCASE and Capitalize Each Word
+        e.preventDefault();
+        const t = this.ed.range()?.toString() ?? '';
+        this.ed.changeCase(t === t.toLowerCase() && t !== t.toUpperCase() ? 'upper' : t === t.toUpperCase() ? 'title' : 'lower');
+        return;
+      }
       if (e.key === 'Escape' && this.painter) {
         this.stopPainter();
         return;
@@ -910,6 +1049,7 @@ export class App {
       };
       if (e.shiftKey && !e.altKey && (e.code === 'Digit7' || e.code === 'Digit8') && inDoc) return run(() => this.ed.toggleList(e.code === 'Digit7' ? 'ol' : 'ul'));
       if (e.altKey) {
+        if (e.code === 'Space') return run(() => this.toggleReadAloud());
         if (k === '0') return run(() => this.ed.setBlock('p'));
         if (k === '1' || k === '2' || k === '3') return run(() => this.ed.setBlock('h' + k));
         return;
@@ -920,6 +1060,7 @@ export class App {
         case 's': return run(() => void (e.shiftKey ? this.saveAs() : this.save()));
         case 'p': return run(() => this.print());
         case 'f': return run(() => this.openFind(false));
+        case 'g': return run(() => void this.gotoPage());
         case 'h': return run(() => this.openFind(true));
         case 'f1': return run(() => this.toggleRibbon());
         case '0': return run(() => this.ed.setZoom(1));
@@ -1157,7 +1298,7 @@ export class App {
     const pick = await fs.pickOpen();
     if (!pick) return;
     this.closeBackstage();
-    if ('path' in pick) await this.openPath(pick.path, false);
+    if ('path' in pick) await this.openPath(pick.path, true);
     else {
       const bytes = new Uint8Array(await pick.file.arrayBuffer());
       await this.openBytes(pick.file.name, null, bytes);
@@ -1182,11 +1323,20 @@ export class App {
     let page = defaultPage();
     let format: Format = 'pagely';
     const text = () => new TextDecoder().decode(bytes).replace(/^\ufeff/, '');
-    if (extn === 'docx') {
+    let fromTemplate = false;
+    if (extn === 'docx' || extn === 'dotx' || extn === 'docm' || extn === 'dotm') {
       const r = readDocx(bytes);
       html = r.html;
       page = r.page;
       format = 'docx';
+      // templates and macro files open as a new document, so saving never overwrites them as plain .docx
+      fromTemplate = extn !== 'docx';
+    } else if (extn === 'xml') {
+      const r = readFlatOpc(text());
+      html = r.html;
+      page = r.page;
+      format = 'docx';
+      fromTemplate = true;
     } else if (extn === 'pagely') {
       const r = parsePagely(text());
       html = r.html;
@@ -1202,14 +1352,21 @@ export class App {
       format = 'txt';
     } else throw new Error('Pagely cannot open this type of file.');
     const base = name.replace(/\.[^.]+$/, '');
-    this.loadContent(html, page, { name: base, path, format, dirty: false });
+    this.loadContent(html, page, { name: base, path: fromTemplate ? null : path, format, dirty: false });
+    if (extn === 'docm' || extn === 'dotm') toast('Opened as a new document. Pagely does not run or keep macros.');
+    else if (fromTemplate) toast(`Opened as a new document. Save it as .docx or .pagely.`);
     if (format === 'txt' || format === 'md' || format === 'html') toast(`Opened as ${format.toUpperCase()}. Some formatting may not be kept when saving in this format.`);
   }
 
-  private encode(format: Format): Uint8Array {
+  private encode(format: ExportFormat): Uint8Array {
     const root = this.cleanRoot();
     switch (format) {
       case 'docx': return writeDocx(root, this.ed.page);
+      case 'dotx': return writeDocx(root, this.ed.page, 'dotx');
+      case 'xml': return writeFlatOpc(root, this.ed.page);
+      case 'odt': return writeOdt(root, this.ed.page, this.doc.name);
+      case 'rtf': return writeRtf(root, this.ed.page);
+      case 'mht': return toMht(root, this.ed.page, this.doc.name);
       case 'txt': return new TextEncoder().encode(toPlainText(root).replace(/\n/g, '\r\n'));
       case 'md': return new TextEncoder().encode(toMarkdown(root));
       case 'html': return new TextEncoder().encode(toHtmlDocument(root, this.ed.page, this.doc.name));
@@ -1232,8 +1389,8 @@ export class App {
   }
 
   async save(): Promise<boolean> {
-    if (!this.doc.path || !fs.isTauri) return this.saveAs();
-    return this.writeTo(this.doc.path, this.doc.format);
+    if (!fs.canSaveInPlace(this.doc.path)) return this.saveAs();
+    return this.writeTo(this.doc.path!, this.doc.format);
   }
 
   async saveAs(format?: Format): Promise<boolean> {
@@ -1256,7 +1413,7 @@ export class App {
     }
     this.closeBackstage();
     const ok = await this.writeTo(real, chosen);
-    if (ok && fs.isTauri) {
+    if (ok && fs.canSaveInPlace(real)) {
       this.doc.path = real;
       this.doc.format = chosen;
       this.doc.name = fs.baseName(real).replace(/\.[^.]+$/, '');
@@ -1282,8 +1439,8 @@ export class App {
     }
   }
 
-  private async exportAs(format: Format): Promise<void> {
-    const path = await fs.pickSave(`${this.doc.name}.${format}`, [{ name: format.toUpperCase(), extensions: [format] }]);
+  private async exportAs(format: ExportFormat, label: string): Promise<void> {
+    const path = await fs.pickSave(`${this.doc.name}.${format}`, [{ name: label, extensions: [format] }]);
     if (!path) return;
     this.closeBackstage();
     try {
@@ -1445,10 +1602,15 @@ export class App {
     main.append(
       h('h2', {}, 'Export'),
       item('pdf', 'PDF', 'Opens the print dialog: choose “Save as PDF” (Microsoft Print to PDF).', () => this.print()),
-      item('newDoc', 'Word Document (.docx)', 'Opens in Microsoft Word, Google Docs and LibreOffice.', () => void this.exportAs('docx')),
-      item('exportDoc', 'Web Page (.html)', 'A single file with the text, pictures and styles.', () => void this.exportAs('html')),
-      item('code', 'Markdown (.md)', 'Headings, lists, links, bold and italic as plain text markup.', () => void this.exportAs('md')),
-      item('wordCount', 'Plain Text (.txt)', 'Text only, without formatting.', () => void this.exportAs('txt')),
+      item('newDoc', 'Word Document (.docx)', 'Opens in Microsoft Word, Google Docs and LibreOffice.', () => void this.exportAs('docx', 'Word Document')),
+      item('newDoc', 'Word Template (.dotx)', 'Word opens a new document based on it each time.', () => void this.exportAs('dotx', 'Word Template')),
+      item('newDoc', 'OpenDocument Text (.odt)', 'The LibreOffice and OpenOffice format; Word and Google Docs open it too.', () => void this.exportAs('odt', 'OpenDocument Text')),
+      item('newDoc', 'Rich Text Format (.rtf)', 'Opens almost everywhere, including WordPad and TextEdit. Lists become plain text markers.', () => void this.exportAs('rtf', 'Rich Text Format')),
+      item('code', 'Word XML Document (.xml)', 'The Word document as one XML file, for tools and scripts.', () => void this.exportAs('xml', 'Word XML Document')),
+      item('exportDoc', 'Web Page (.html)', 'A single file with the text, pictures and styles.', () => void this.exportAs('html', 'Web Page')),
+      item('exportDoc', 'Single File Web Page (.mht)', 'A web archive with the pictures as separate parts. Opens in Word, Edge and Chrome.', () => void this.exportAs('mht', 'Single File Web Page')),
+      item('code', 'Markdown (.md)', 'Headings, lists, links, bold and italic as plain text markup.', () => void this.exportAs('md', 'Markdown')),
+      item('wordCount', 'Plain Text (.txt)', 'Text only, without formatting.', () => void this.exportAs('txt', 'Plain Text')),
     );
   }
 
@@ -1469,6 +1631,14 @@ export class App {
       }),
       this.bsCard(dark ? 'sun' : 'moon', dark ? 'Switch to the light theme' : 'Switch to the dark theme', 'Change the color scheme of Pagely.', () => {
         this.setDark(!dark);
+        this.bsOptions(main);
+      }),
+      this.bsCard('quote', `Smart quotes: ${this.ed.smartQuotes ? 'on' : 'off'}`, 'Replace straight quotes with curly quotes as you type.', () => {
+        this.setAutoCorrect('quotes', !this.ed.smartQuotes);
+        this.bsOptions(main);
+      }),
+      this.bsCard('link', `AutoFormat as you type: ${this.ed.autoFormat ? 'on' : 'off'}`, 'Web addresses become links; "- ", "1. ", "# " and "> " start lists, headings and quotes; "--" becomes a dash.', () => {
+        this.setAutoCorrect('format', !this.ed.autoFormat);
         this.bsOptions(main);
       }),
       this.bsCard('keyboard', 'Keyboard shortcuts', 'Every shortcut Pagely understands.', () => this.shortcutsDialog()),
@@ -1533,21 +1703,33 @@ export class App {
       b.addEventListener('click', f);
       qat.append(b);
     };
+    if (!fs.isTauri) q('newDoc', 'New document (Ctrl+N is reserved by the browser)', () => void this.newDoc());
     q('save', 'Save (Ctrl+S)', () => void this.save());
     q('undo', 'Undo (Ctrl+Z)', () => this.ed.undo());
     q('redo', 'Redo (Ctrl+Y)', () => this.ed.redo());
     if (localStorage.getItem('pagely.spell') === '0') this.ed.root.spellcheck = false;
+    if (localStorage.getItem('pagely.marks') === '1') this.ed.setShowMarks(true);
+    if (localStorage.getItem('pagely.smartQuotes') === '0') this.ed.smartQuotes = false;
+    if (localStorage.getItem('pagely.autoFormat') === '0') this.ed.autoFormat = false;
     const min = document.getElementById('win-min')!;
     const max = document.getElementById('win-max')!;
     const close = document.getElementById('win-close')!;
     min.innerHTML = icon('minimize', 14);
     max.innerHTML = icon('maximize', 12);
     close.innerHTML = icon('close', 14);
-    window.addEventListener('resize', () => this.ed.scheduleLayout());
+    window.addEventListener('resize', () => {
+      if (this.ed.autoFit) this.ed.fitWidth(true);
+      this.ed.scheduleLayout();
+    });
+    // phones and narrow windows: start with the whole page width visible instead of scrolling sideways
+    if (this.ed.scroller.clientWidth < pageDims(this.ed.page).w * this.ed.zoom) this.ed.fitWidth(true);
     if (!fs.isTauri) {
       (document.querySelector('.tb-ctrl') as HTMLElement).style.display = 'none';
       window.addEventListener('beforeunload', (e) => {
-        if (this.doc.dirty) e.preventDefault();
+        if (this.doc.dirty) {
+          e.preventDefault();
+          e.returnValue = ''; // some browsers only warn when this is set
+        }
       });
       await this.checkRecovery();
       return;

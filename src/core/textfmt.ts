@@ -277,3 +277,32 @@ img{max-width:100%;height:auto}hr.pb{border:0;break-after:page}ul,ol{margin:0 0 
 @media print{body{background:#fff}main{box-shadow:none;margin:0;max-width:none;padding:0}}
 </style></head><body><main>${root.innerHTML}</main></body></html>`;
 }
+
+// ---------------- single file web page (.mht) ----------------
+
+// absolute part locations (Chrome resolves picture links against the page part)
+const BASE = 'file:///C:/Pagely/';
+
+function b64Lines(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin).replace(/.{76}/g, '$&\r\n');
+}
+
+/** MIME HTML archive: the standalone HTML page with its pictures as separate parts (Word, Edge, Chrome). */
+export function toMht(root: HTMLElement, page: PageSetup, title: string): Uint8Array {
+  const parts: { type: string; loc: string; data: string }[] = [];
+  let html = toHtmlDocument(root, page, title);
+  let n = 0;
+  html = html.replace(/(<img\b[^>]*?\bsrc=")data:(image\/[a-z+.-]+);base64,([^"]*)"/gi, (_m, pre: string, type: string, data: string) => {
+    const loc = `${title.replace(/[^\w.-]+/g, '_') || 'document'}_files/image${String(++n).padStart(3, '0')}.${type.split('/')[1].replace('jpeg', 'jpg').replace('svg+xml', 'svg')}`;
+    parts.push({ type, loc, data: data.replace(/\s+/g, '').replace(/.{76}/g, '$&\r\n') });
+    return `${pre}${loc}"`;
+  });
+  const boundary = '----=_NextPart_Pagely_' + Date.now().toString(16);
+  let out = `MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary="${boundary}"; type="text/html"\r\n\r\n`;
+  out += `--${boundary}\r\nContent-Type: text/html; charset="utf-8"\r\nContent-Transfer-Encoding: base64\r\nContent-Location: ${BASE}document.htm\r\n\r\n${b64Lines(new TextEncoder().encode(html))}\r\n`;
+  for (const p of parts) out += `--${boundary}\r\nContent-Type: ${p.type}\r\nContent-Transfer-Encoding: base64\r\nContent-Location: ${BASE}${p.loc}\r\n\r\n${p.data}\r\n`;
+  out += `--${boundary}--\r\n`;
+  return new TextEncoder().encode(out);
+}

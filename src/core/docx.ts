@@ -11,7 +11,7 @@ const EMU = 9525; // EMUs per CSS px
 
 // ====================================================================== shared helpers
 
-function cssColorToHex(c: string): string | null {
+export function cssColorToHex(c: string): string | null {
   c = c.trim().toLowerCase();
   let m = /^#([0-9a-f]{6})$/.exec(c);
   if (m) return m[1].toUpperCase();
@@ -27,7 +27,7 @@ function cssColorToHex(c: string): string | null {
 }
 
 /** CSS length to px (pt, px, cm, in, em relative to 16px). */
-function cssLenPx(v: string, emBase = 16): number | null {
+export function cssLenPx(v: string, emBase = 16): number | null {
   const m = /^(-?\d+(?:\.\d+)?)(px|pt|cm|mm|in|em|rem|%)?$/.exec(v.trim());
   if (!m) return null;
   const n = Number(m[1]);
@@ -57,7 +57,7 @@ export function fontSizePt(v: string, basePt = 11): number | null {
 
 // ====================================================================== writer
 
-interface RunProps {
+export interface RunProps {
   b?: boolean;
   i?: boolean;
   u?: boolean;
@@ -124,7 +124,7 @@ function styleOf(el: Element): CSSStyleDeclaration {
   return (el as HTMLElement).style;
 }
 
-function inheritRun(el: Element, p: RunProps): RunProps {
+export function inheritRun(el: Element, p: RunProps): RunProps {
   const q: RunProps = { ...p };
   const t = el.tagName;
   if (t === 'B' || t === 'STRONG') q.b = true;
@@ -437,8 +437,47 @@ const STYLES_XML = (() => {
   );
 })();
 
-/** Builds a .docx from the editor root element (its children are blocks). */
-export function writeDocx(root: HTMLElement, page: PageSetup): Uint8Array {
+/** Main-part content types: a normal document and a template differ only here. */
+const MAIN_TYPE: Record<DocxKind, string> = {
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml',
+  dotx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml',
+};
+export type DocxKind = 'docx' | 'dotx';
+
+/** Builds a .docx (or .dotx template) from the editor root element (its children are blocks). */
+export function writeDocx(root: HTMLElement, page: PageSetup, kind: DocxKind = 'docx'): Uint8Array {
+  return zipSync(docxParts(root, page, kind), { level: 6 });
+}
+
+/** Word XML Document (.xml, "Flat OPC"): the same parts as a .docx in one XML file, no zip. */
+export function writeFlatOpc(root: HTMLElement, page: PageSetup): Uint8Array {
+  const files = docxParts(root, page, 'docx');
+  const ct = strFromU8(files['[Content_Types].xml']);
+  const defaults: Record<string, string> = {};
+  const overrides: Record<string, string> = {};
+  for (const m of ct.matchAll(/<Default Extension="([^"]+)" ContentType="([^"]+)"\/>/g)) defaults[m[1]] = m[2];
+  for (const m of ct.matchAll(/<Override PartName="([^"]+)" ContentType="([^"]+)"\/>/g)) overrides[m[1]] = m[2];
+  let out = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<?mso-application progid="Word.Document"?>\n<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage">';
+  for (const [name, bytes] of Object.entries(files)) {
+    if (name === '[Content_Types].xml') continue;
+    const type = overrides['/' + name] ?? defaults[name.split('.').pop() ?? ''] ?? 'application/octet-stream';
+    if (/xml$/.test(type)) {
+      const xml = strFromU8(bytes).replace(/^<\?xml[^>]*\?>/, '');
+      out += `<pkg:part pkg:name="/${name}" pkg:contentType="${type}"${name.endsWith('.rels') ? ' pkg:padding="256"' : ''}><pkg:xmlData>${xml}</pkg:xmlData></pkg:part>`;
+    } else {
+      out += `<pkg:part pkg:name="/${name}" pkg:contentType="${type}" pkg:compression="store"><pkg:binaryData>${toBase64(bytes).replace(/.{76}/g, '$&\n')}</pkg:binaryData></pkg:part>`;
+    }
+  }
+  return strToU8(out + '</pkg:package>');
+}
+
+export function toBase64(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+function docxParts(root: HTMLElement, page: PageSetup, kind: DocxKind): Record<string, Uint8Array> {
   const pw = page.landscape ? page.height : page.width;
   const ph = page.landscape ? page.width : page.height;
   const textW = Math.max(96, pw - page.ml - page.mr);
@@ -507,7 +546,7 @@ export function writeDocx(root: HTMLElement, page: PageSetup): Uint8Array {
   const ct =
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>` +
     Array.from(mediaTypes).map((e) => `<Default Extension="${e}" ContentType="image/${e}"/>`).join('') +
-    `<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/><Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>` +
+    `<Override PartName="/word/document.xml" ContentType="${MAIN_TYPE[kind]}"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/><Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>` +
     (hf.header ? '<Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>' : '') +
     (hf.footer ? '<Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>' : '') +
     `<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/></Types>`;
@@ -531,7 +570,7 @@ export function writeDocx(root: HTMLElement, page: PageSetup): Uint8Array {
   files['word/settings.xml'] = strToU8(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:defaultTabStop w:val="720"/><w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat></w:settings>`);
   files['word/_rels/document.xml.rels'] = strToU8(docRels);
   for (const [n, b] of Object.entries(ctx.media)) files['word/media/' + n] = b;
-  return zipSync(files, { level: 6 });
+  return files;
 }
 
 // ====================================================================== reader
@@ -904,6 +943,35 @@ function hfText(xml: string): string {
   return out.trim().slice(0, 500);
 }
 
+/** Reads a Word XML Document (Flat OPC): the parts of a .docx inside one XML file. */
+export function readFlatOpc(src: string): { html: string; page: PageSetup } {
+  if (!/<(\w+:)?package\b/.test(src) || !/<(\w+:)?part\b/.test(src)) throw new Error('This XML file is not a Word XML Document.');
+  const files: Record<string, Uint8Array> = {};
+  let total = 0;
+  for (const m of src.matchAll(/<(\w+:)?part\b([^>]*)>([\s\S]*?)<\/\1part>/g)) {
+    const name = /\bname="([^"]+)"/.exec(m[2])?.[1]?.replace(/^\//, '');
+    if (!name) continue;
+    const xml = /<(\w+:)?xmlData>([\s\S]*)<\/\1xmlData>/.exec(m[3]);
+    const bin = /<(\w+:)?binaryData>([\s\S]*)<\/\1binaryData>/.exec(m[3]);
+    let bytes: Uint8Array | null = null;
+    if (xml) bytes = strToU8(xml[2]);
+    else if (bin) {
+      try {
+        const b = atob(bin[2].replace(/\s+/g, ''));
+        bytes = new Uint8Array(b.length);
+        for (let i = 0; i < b.length; i++) bytes[i] = b.charCodeAt(i);
+      } catch {
+        bytes = null;
+      }
+    }
+    if (!bytes) continue;
+    total += bytes.length;
+    if (total > MAX_UNZIPPED) throw new Error('This document is too large to open.');
+    files[name] = bytes;
+  }
+  return readDocxFiles(files);
+}
+
 export function readDocx(bytes: Uint8Array): { html: string; page: PageSetup } {
   let total = 0;
   let files: Record<string, Uint8Array>;
@@ -918,6 +986,10 @@ export function readDocx(bytes: Uint8Array): { html: string; page: PageSetup } {
   } catch (e) {
     throw new Error((e as Error).message?.includes('too large') ? (e as Error).message : 'This file is not a valid Word document (.docx).');
   }
+  return readDocxFiles(files);
+}
+
+function readDocxFiles(files: Record<string, Uint8Array>): { html: string; page: PageSetup } {
   const text = (p: string) => (files[p] ? strFromU8(files[p]) : undefined);
   const rootRels = readRels(text('_rels/.rels'));
   const mainTarget = Object.values(rootRels).find((r) => /document(2)?\.xml$/.test(r.target))?.target ?? 'word/document.xml';

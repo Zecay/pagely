@@ -1959,3 +1959,71 @@ table.keys td.kbd {
 .bs-card b { display: block; font-size: 14px; font-weight: 600; }
 .bs-card small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
 #doc.painting { cursor: copy; }
+
+/* ---------------- phones and narrow windows ---------------- */
+@media (max-width: 640px) {
+  /* the title sits on the right of the quick access buttons instead of being hidden by them */
+  .tb-title {
+    padding: 0 10px 0 160px;
+    justify-content: flex-end;
+  }
+  #canvas {
+    padding: 8px 8px 32px;
+  }
+  .zoom-slider {
+    display: none;
+  }
+  /* File menu: the section list becomes a scrolling strip above the content */
+  #backstage {
+    flex-direction: column;
+  }
+  .bs-nav {
+    width: auto;
+    flex-direction: row;
+    overflow-x: auto;
+    padding: 0;
+    flex: none;
+  }
+  .bs-back,
+  .bs-item {
+    padding: 12px 14px;
+    white-space: nowrap;
+  }
+  .bs-back {
+    margin-bottom: 0;
+  }
+  .bs-main {
+    padding: 4px 16px 32px;
+  }
+  /* Appearance panel covers the window instead of squeezing the document */
+  #studio {
+    width: 100%;
+  }
+  :root[data-studio] #ribbon,
+  :root[data-studio] #workspace,
+  :root[data-studio] #statusbar {
+    margin-right: 0;
+  }
+}
+
+/* ---------------- formatting marks and read aloud ---------------- */
+#doc.show-marks :is(p, h1, h2, h3, h4, blockquote, li, td, th)::after {
+  content: '¶';
+  color: #8a9bc4;
+  font: 400 10pt Calibri, 'Segoe UI', sans-serif;
+  font-style: normal;
+  margin-left: 1px;
+  pointer-events: none;
+}
+#doc.show-marks pre::after {
+  content: '¶';
+  color: #8a9bc4;
+}
+::highlight(read-aloud) {
+  background-color: rgba(43, 95, 180, 0.16);
+}
+@media print {
+  #doc.show-marks *::after {
+    content: none !important;
+  }
+}

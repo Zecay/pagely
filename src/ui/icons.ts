@@ -97,6 +97,9 @@ const defs: Record<string, string> = {
   palette: P('M12 3a9 9 0 100 18c1.4 0 2-.9 2-1.8 0-1.3-1-1.7-1-2.7 0-.9.7-1.5 1.7-1.5H17a4 4 0 004-4c0-4.4-4-8-9-8z') + P('M7.5 11.5h.01M10 7.5h.01M15 7.5h.01', 'a'),
   keyboard: R(3, 6, 18, 12, '', 2) + P('M7 10h.01M11 10h.01M15 10h.01M7 14h10'),
   styles: T(2, 15, 'A', 12) + T(10, 20, 'a', 11, 'a'),
+  speak: P('M4 9h4l5-4v14l-5-4H4z') + P('M16.5 9a4 4 0 010 6M19 6.5a7.5 7.5 0 010 11', 'a'),
+  sort: T(1, 10, 'A', 8) + T(1, 21, 'Z', 8, 'a') + P('M17 4v16M14 17l3 3 3-3'),
+  review: P('M4 4h16v12H9l-5 4z') + P('M8 9h8M8 12h5', 'a'),
 };
 
 export function icon(name: string, size = 16): string {

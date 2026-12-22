@@ -14,6 +14,7 @@ export const DEFAULT_FONT = 'Calibri';
 interface Snapshot {
   html: string;
   sel: [number, number] | null;
+  page: string; // page setup as JSON, so undo also reverts margins, size and header/footer
 }
 
 export interface FormatState {
@@ -53,6 +54,8 @@ export class Editor {
   private imgBox: HTMLElement;
   page: PageSetup;
   zoom = 1;
+  /** True while the zoom follows the window width (Page Width, and narrow screens at start). */
+  autoFit = false;
   pageCount = 1;
   private undoStack: Snapshot[] = [];
   private redoStack: Snapshot[] = [];
@@ -393,14 +396,14 @@ export class Editor {
   // ================================================================ undo
 
   private snapshot(): Snapshot {
-    return { html: this.root.innerHTML, sel: this.saveSel() };
+    return { html: this.root.innerHTML, sel: this.saveSel(), page: JSON.stringify(this.page) };
   }
 
   /** Records the current state before a change. */
   checkpoint(): void {
     const s = this.snapshot();
     const top = this.undoStack[this.undoStack.length - 1];
-    if (top && top.html === s.html) {
+    if (top && top.html === s.html && top.page === s.page) {
       top.sel = s.sel;
     } else {
       this.undoStack.push(s);
@@ -420,7 +423,7 @@ export class Editor {
   undo(): void {
     const cur = this.snapshot();
     let s = this.undoStack.pop();
-    while (s && s.html === cur.html) {
+    while (s && s.html === cur.html && s.page === cur.page) {
       this.undoBytes -= s.html.length;
       s = this.undoStack.pop();
     }
@@ -439,7 +442,18 @@ export class Editor {
     this.apply(s);
   }
 
+  /** Called after undo or redo changed the page setup. */
+  onPageChange: () => void = () => {};
+
   private apply(s: Snapshot): void {
+    if (s.page !== JSON.stringify(this.page)) {
+      try {
+        this.setPage(JSON.parse(s.page));
+        this.onPageChange();
+      } catch {
+        /* keep the current page */
+      }
+    }
     this.root.innerHTML = s.html;
     this.focus();
     this.restoreSel(s.sel);
@@ -535,7 +549,9 @@ export class Editor {
     r.addEventListener('input', (e) => {
       this.hideImgBox();
       // run after the event: editing commands are refused while another one is still dispatching
-      if ((e as InputEvent).inputType === 'insertText' && (e as InputEvent).data?.endsWith(' ') && this.autoFormat) queueMicrotask(() => this.autoformat());
+      const data = (e as InputEvent).inputType === 'insertText' ? (e as InputEvent).data : null;
+      if (data?.endsWith(' ') && this.autoFormat) queueMicrotask(() => this.autoLink() || this.autoformat());
+      if ((data === '"' || data === "'") && this.smartQuotes) queueMicrotask(() => this.smartQuote(data));
       this.changed();
     });
     r.addEventListener('paste', (e) => this.onPaste(e));
@@ -543,6 +559,8 @@ export class Editor {
     r.addEventListener('load', () => this.scheduleLayout(), true);
     void document.fonts?.ready.then(() => this.scheduleLayout(true));
     r.addEventListener('drop', (e) => this.onDrop(e));
+    r.addEventListener('dragstart', () => (this.dragInside = true));
+    r.addEventListener('dragend', () => (this.dragInside = false));
     r.addEventListener('keydown', (e) => this.onKey(e));
     r.addEventListener('click', (e) => {
       const t = e.target as HTMLElement;
@@ -678,7 +696,7 @@ export class Editor {
         return;
       }
     }
-    if (e.key === 'Backspace' && this.selImg) {
+    if ((e.key === 'Backspace' || e.key === 'Delete') && this.selImg) {
       e.preventDefault();
       const img = this.selImg;
       this.edit(() => img.remove());
@@ -707,7 +725,13 @@ export class Editor {
     if (!dt) return;
     e.preventDefault();
     const files = Array.from(dt.files).filter((f) => /^image\/(png|jpeg|gif|webp|bmp)$/.test(f.type));
-    if (files.length && !dt.getData('text/html')) {
+    // a picture copied from a web page also carries HTML whose remote <img> the sanitizer drops: use the file then
+    const htmlKeeps = () => {
+      const t = document.createElement('div');
+      t.innerHTML = sanitizeHtml(dt.getData('text/html'));
+      return !!(t.textContent?.trim() || t.querySelector('img'));
+    };
+    if (files.length && (!dt.getData('text/html') || !htmlKeeps())) {
       void this.insertImageFiles(files);
       return;
     }
@@ -718,17 +742,25 @@ export class Editor {
   }
   plainPaste = false;
 
+  /** True while a drag that started inside the document is in progress (a native move is fine then). */
+  private dragInside = false;
+
   private onDrop(e: DragEvent): void {
-    const files = Array.from(e.dataTransfer?.files ?? []).filter((f) => /^image\//.test(f.type));
-    if (!files.length) return;
+    const dt = e.dataTransfer;
+    const files = Array.from(dt?.files ?? []).filter((f) => /^image\//.test(f.type));
+    if (this.dragInside && !files.length) return;
+    const html = dt?.getData('text/html') ?? '';
+    const text = dt?.getData('text/plain') ?? '';
+    if (!files.length && !html && !text) return;
     e.preventDefault();
     const pos = (document as any).caretRangeFromPoint?.(e.clientX, e.clientY) as Range | null;
-    if (pos) {
+    if (pos && this.root.contains(pos.startContainer)) {
       const s = getSelection()!;
       s.removeAllRanges();
       s.addRange(pos);
     }
-    void this.insertImageFiles(files);
+    if (files.length) void this.insertImageFiles(files);
+    else this.insertHtml(html || textToHtml(text));
   }
 
   async insertImageFiles(files: File[]): Promise<void> {
@@ -1492,9 +1524,11 @@ export class Editor {
     this.root.style.setProperty('--content-h', `${pageDims(p).h - p.mt - p.mb}px`);
     this.lastPageSig = '';
     this.scheduleLayout(true);
+    if (this.autoFit) this.fitWidth(true);
   }
 
-  setZoom(z: number): void {
+  setZoom(z: number, auto = false): void {
+    this.autoFit = auto;
     this.zoom = Math.max(0.25, Math.min(5, Math.round(z * 100) / 100));
     this.host.style.transform = `scale(${this.zoom})`;
     this.sizeSizer();
@@ -1502,9 +1536,13 @@ export class Editor {
     this.onLayout();
   }
 
-  fitWidth(): void {
+  /** Zooms so the page fills the window width; with `keep` it refits when the window or page size changes. */
+  fitWidth(keep = false): void {
     const { w } = pageDims(this.page);
-    this.setZoom((this.scroller.clientWidth - 48) / w);
+    const cs = getComputedStyle(this.scroller);
+    const pad = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+    // rounded down so the page never ends up a few pixels wider than the window
+    this.setZoom(Math.floor(((this.scroller.clientWidth - pad) / w) * 100) / 100, keep);
   }
 
   private sizeSizer(): void {
@@ -1794,13 +1832,181 @@ export class Editor {
 
   // ================================================================ stats & outline
 
-  stats(): { words: number; chars: number; charsNoSpaces: number; paragraphs: number; lines: number } {
-    const text = this.root.textContent ?? '';
+  /** Text of the document (or of `range`) with a line break between blocks, so words in neighbouring paragraphs stay apart. */
+  private plainText(range?: Range): string {
+    let out = '';
+    let lastBlock: HTMLElement | null = null;
+    const w = document.createTreeWalker(range ? range.commonAncestorContainer : this.root, NodeFilter.SHOW_TEXT);
+    const nodes: Text[] = [];
+    if (range && range.commonAncestorContainer.nodeType === 3) nodes.push(range.commonAncestorContainer as Text);
+    for (let n = w.nextNode(); n; n = w.nextNode()) if (!range || range.intersectsNode(n)) nodes.push(n as Text);
+    for (const t of nodes) {
+      const b = this.blockOf(t);
+      if (out && b !== lastBlock) out += '\n';
+      lastBlock = b;
+      const a = range && t === range.startContainer ? range.startOffset : 0;
+      const e = range && t === range.endContainer ? range.endOffset : t.data.length;
+      out += t.data.slice(a, e);
+    }
+    return out;
+  }
+
+  stats(selection = false): { words: number; chars: number; charsNoSpaces: number; paragraphs: number; lines: number } {
+    const r = selection ? this.range() : null;
+    if (selection && (!r || r.collapsed)) return { words: 0, chars: 0, charsNoSpaces: 0, paragraphs: 0, lines: 0 };
+    const text = this.plainText(r ?? undefined);
     const words = (text.match(/[\p{L}\p{N}][\p{L}\p{N}'’\-_.]*/gu) ?? []).length;
-    const chars = text.replace(/​/g, '').length;
-    const charsNoSpaces = text.replace(/[\s​]/g, '').length;
-    const paragraphs = Array.from(this.root.querySelectorAll(BLOCK_SEL)).filter((b) => (b.textContent ?? '').trim()).length;
+    const chars = text.replace(/[\u200b\n]/g, '').length;
+    const charsNoSpaces = text.replace(/[\s\u200b]/g, '').length;
+    const paragraphs = text.split('\n').filter((l) => l.trim()).length;
     return { words, chars, charsNoSpaces, paragraphs, lines: 0 };
+  }
+
+  // ================================================================ Word extras
+
+  /** Show/hide formatting marks (¶ at paragraph ends, → for tabs is not possible in CSS, page breaks labelled). */
+  setShowMarks(on: boolean): void {
+    this.root.classList.toggle('show-marks', on);
+  }
+  get showMarks(): boolean {
+    return this.root.classList.contains('show-marks');
+  }
+
+  /**
+   * Sorts like Word's Sort: table rows by the caret's column (header row stays), the selected items of one
+   * list, or the selected top-level paragraphs. Returns what was sorted, or '' when there is nothing to sort.
+   */
+  sort(desc: boolean): 'rows' | 'items' | 'paragraphs' | '' {
+    const coll = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+    const cmp = (a: string, b: string) => (desc ? -1 : 1) * coll.compare(a.trim(), b.trim());
+    const cell = this.cell();
+    if (cell) {
+      const table = cell.closest('table') as HTMLTableElement;
+      const col = this.colIndex(cell);
+      const body = table.tBodies[0];
+      if (!body) return '';
+      const rows = Array.from(body.rows);
+      if (rows.length < 2 || rows.some((r) => Array.from(r.cells).some((c) => (c.rowSpan || 1) > 1))) return '';
+      const key = (r: HTMLTableRowElement) => {
+        let i = 0;
+        for (const c of Array.from(r.cells)) {
+          if (col < i + (c.colSpan || 1)) return c.textContent ?? '';
+          i += c.colSpan || 1;
+        }
+        return '';
+      };
+      this.edit(() => body.append(...rows.sort((a, b) => cmp(key(a), key(b)))));
+      return 'rows';
+    }
+    const r = this.ensureSelection();
+    const blocks = this.selectedBlocks();
+    const lis = blocks.filter((b) => b.tagName === 'LI');
+    if (lis.length && lis.length === blocks.length) {
+      const list = lis[0].parentElement!;
+      const items = r.collapsed ? (Array.from(list.children).filter((c) => c.tagName === 'LI') as HTMLElement[]) : lis.filter((l) => l.parentElement === list);
+      if (items.length < 2) return '';
+      const text = (li: HTMLElement) => Array.from(li.childNodes).filter((c) => !(c.nodeType === 1 && /^(UL|OL)$/.test((c as Element).tagName))).map((c) => c.textContent).join('');
+      const anchor = document.createComment('');
+      items[0].before(anchor);
+      this.edit(() => {
+        anchor.after(...items.sort((a, b) => cmp(text(a), text(b))));
+        anchor.remove();
+      });
+      return 'items';
+    }
+    if (r.collapsed) return '';
+    const tops = Array.from(new Set(blocks.map((b) => this.topOf(b)).filter((t): t is HTMLElement => !!t && /^(P|H[1-4]|BLOCKQUOTE|PRE)$/.test(t.tagName))));
+    if (tops.length < 2) return '';
+    const anchor = document.createComment('');
+    tops[0].before(anchor);
+    this.edit(() => {
+      anchor.after(...tops.sort((a, b) => cmp(a.textContent ?? '', b.textContent ?? '')));
+      anchor.remove();
+    });
+    return 'paragraphs';
+  }
+
+  smartQuotes = true;
+
+  /** AutoCorrect: a straight quote just typed becomes a curly opening or closing quote. */
+  private smartQuote(ch: string): void {
+    const r = this.range();
+    if (!r || !r.collapsed || r.startContainer.nodeType !== 3 || r.startOffset < 1) return;
+    const t = r.startContainer as Text;
+    if (t.data[r.startOffset - 1] !== ch || t.parentElement?.closest('pre, code')) return;
+    const prev = r.startOffset >= 2 ? t.data[r.startOffset - 2] : '';
+    const open = !prev || /[\s([{\u201c\u2018\u2014\u2013-]/.test(prev);
+    const rep = ch === '"' ? (open ? '\u201c' : '\u201d') : open ? '\u2018' : '\u2019';
+    const q = document.createRange();
+    q.setStart(t, r.startOffset - 1);
+    q.setEnd(t, r.startOffset);
+    getSelection()!.removeAllRanges();
+    getSelection()!.addRange(q);
+    document.execCommand('insertText', false, rep);
+  }
+
+  /** AutoCorrect: a web address followed by a space becomes a link. Returns true when it made one. */
+  private autoLink(): boolean {
+    const r = this.range();
+    if (!r || !r.collapsed || r.startContainer.nodeType !== 3) return false;
+    const t = r.startContainer as Text;
+    if (t.parentElement?.closest('a, pre, code')) return false;
+    const before = t.data.slice(0, r.startOffset).replace(/\u00a0/g, ' ');
+    const m = /(?:^|\s)((?:https?:\/\/|www\.)[^\s<>"]+[^\s<>".,;:!?)\]'])\s$/i.exec(before);
+    if (!m) return false;
+    const end = r.startOffset - 1;
+    const start = end - m[1].length;
+    this.checkpoint();
+    const range = document.createRange();
+    range.setStart(t, start);
+    range.setEnd(t, end);
+    const a = document.createElement('a');
+    a.href = /^www\./i.test(m[1]) ? 'https://' + m[1] : m[1];
+    range.surroundContents(a);
+    const after = a.nextSibling;
+    if (after && after.nodeType === 3) {
+      const c = document.createRange();
+      c.setStart(after, Math.min(1, (after as Text).data.length));
+      c.collapse(true);
+      getSelection()!.removeAllRanges();
+      getSelection()!.addRange(c);
+    }
+    this.changed();
+    return true;
+  }
+
+  /** Text blocks to read aloud: the selection, or from the caret's block to the end. */
+  readingBlocks(): HTMLElement[] {
+    const all = Array.from(this.root.querySelectorAll<HTMLElement>(BLOCK_SEL)).filter((b) => !b.querySelector(BLOCK_SEL) || Array.from(b.childNodes).some((c) => c.nodeType === 3 && (c as Text).data.trim()));
+    const r = this.range();
+    if (!r) return all;
+    if (!r.collapsed) return this.selectedBlocks();
+    const start = this.blockOf(r.startContainer);
+    const i = start ? all.indexOf(start) : 0;
+    return all.slice(Math.max(0, i));
+  }
+
+  /** Marks (or clears) the block being read aloud. */
+  markReading(el: HTMLElement | null): void {
+    const hl = (CSS as any).highlights as Map<string, unknown> | undefined;
+    if (!hl) return;
+    if (!el) {
+      hl.delete('read-aloud');
+      return;
+    }
+    const r = document.createRange();
+    r.selectNodeContents(el);
+    hl.set('read-aloud', new (window as any).Highlight(r));
+    const er = el.getBoundingClientRect();
+    const sr = this.scroller.getBoundingClientRect();
+    if (er.top < sr.top || er.bottom > sr.bottom) this.scroller.scrollTop += er.top - sr.top - sr.height / 3;
+  }
+
+  /** Text of a block without nested lists, for reading aloud. */
+  blockText(el: HTMLElement): string {
+    let s = '';
+    for (const c of Array.from(el.childNodes)) if (!(c.nodeType === 1 && /^(UL|OL|TABLE)$/.test((c as Element).tagName))) s += c.textContent ?? '';
+    return s.replace(/[\u200b]/g, '').trim();
   }
 
   headings(): HTMLElement[] {
