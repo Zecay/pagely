@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { describe, it, expect } from 'vitest';
-import { unzipSync, zipSync, strFromU8 } from 'fflate';
+import { unzipSync, zipSync, strFromU8, strToU8 } from 'fflate';
 import { sanitizeHtml, textToHtml } from '../src/core/sanitize';
 import { writeDocx, readDocx, writeFlatOpc, readFlatOpc, fontSizePt } from '../src/core/docx';
+import { deleteColumn, deleteRow, insertColumn, insertRow, tableGrid } from '../src/core/structure';
 import { writeOdt } from '../src/core/odt';
 import { writeRtf } from '../src/core/rtf';
 import { toMarkdown, markdownToHtml, toPlainText, toMht } from '../src/core/textfmt';
@@ -97,7 +98,9 @@ describe('docx', () => {
     expect(d.querySelector('hr.pb')).toBeTruthy();
     expect(d.querySelector('td[colspan="2"]')?.textContent).toBe('wide');
     expect(d.querySelector('blockquote')?.textContent).toBe('quoted');
-    expect(d.querySelectorAll('pre').length).toBe(2);
+    // a code block stays one block
+    expect(d.querySelectorAll('pre').length).toBe(1);
+    expect(d.querySelector('pre')?.innerHTML).toBe('code line 1<br>code line 2');
     expect(d.querySelector('img')?.getAttribute('width')).toBe('120');
     expect(back.page.landscape).toBe(true);
     expect(Math.round(back.page.mt)).toBe(48);
@@ -230,6 +233,118 @@ describe('release 0.2.0 fixes', () => {
     const r = root('<table><tbody><tr><td>x<ol><li>one</li><li>two</li></ol></td></tr></tbody></table>');
     expect(toPlainText(r)).toContain('1. one');
     expect(toMarkdown(r)).toContain('two');
+  });
+});
+
+describe('Word content Pagely cannot keep', () => {
+  const NS = 'xmlns:w="w" xmlns:m="m" xmlns:mc="mc" xmlns:wps="wps" xmlns:r="r"';
+  const docx = (body: string, extra: Record<string, string> = {}) => {
+    const files: Record<string, Uint8Array> = { 'word/document.xml': strToU8(`<w:document ${NS}><w:body>${body}</w:body></w:document>`) };
+    for (const [k, v] of Object.entries(extra)) files[k] = strToU8(v);
+    return readDocx(zipSync(files));
+  };
+  const run = (t: string) => `<w:r><w:t>${t}</w:t></w:r>`;
+
+  it('keeps text moved with Track Changes, once, in its new place', () => {
+    const r = docx(
+      `<w:p><w:pPr><w:rPr><w:moveFrom w:id="1"/></w:rPr></w:pPr><w:moveFrom w:id="2">${run('moved')}</w:moveFrom></w:p>` +
+        `<w:p>${run('stays')}</w:p><w:p><w:moveTo w:id="3">${run('moved')}</w:moveTo></w:p>`,
+    );
+    expect(Array.from(root(r.html).querySelectorAll('p')).map((p) => p.textContent)).toEqual(['stays', 'moved']);
+    expect(r.lost.join()).toMatch(/Tracked changes/);
+  });
+
+  it('names what would be lost', () => {
+    const r = docx(
+      `<w:p><w:commentRangeStart w:id="0"/>${run('a')}<w:r><w:footnoteReference w:id="2"/></w:r><m:oMath/></w:p>` +
+        '<w:p><w:r><mc:AlternateContent><mc:Choice><w:drawing><wps:wsp><wps:txbx><w:txbxContent/></wps:txbx></wps:wsp></w:drawing></mc:Choice></mc:AlternateContent></w:r></w:p>' +
+        `<w:p><w:pPr><w:sectPr><w:cols w:num="2"/></w:sectPr></w:pPr></w:p><w:p>${run('b')}</w:p>`,
+    );
+    for (const label of [/^Comments/, /^Footnotes/, /^Equations/, /^Text boxes/, /^Section breaks/, /^Text columns/]) expect(r.lost.some((l) => label.test(l))).toBe(true);
+    expect(r.lost).toHaveLength(6);
+  });
+
+  it('flags custom styles but not the everyday built-in ones', () => {
+    const styles = (name: string) => ({ 'word/styles.xml': `<w:styles ${NS}><w:style w:type="paragraph" w:styleId="S"><w:name w:val="${name}"/><w:pPr><w:ind w:left="720"/></w:pPr></w:style></w:styles>` });
+    const body = `<w:p><w:pPr><w:pStyle w:val="S"/></w:pPr>${run('a')}</w:p>`;
+    expect(docx(body, styles('List Paragraph')).lost).toEqual([]);
+    expect(docx(body, styles('Company Quote')).lost).toHaveLength(1);
+  });
+
+  it('never warns about files Pagely wrote, and keeps cell alignment', () => {
+    const page = { ...defaultPage(), header: 'Report', pageNumbers: 'bottom-center' as const };
+    const d = root(
+      '<p class="title">T</p><h1>H</h1><p style="text-align: center">x <b>b</b> <a href="https://example.com">l</a></p><ul><li>one<ul><li>two</li></ul></li></ul><hr><hr class="pb"><blockquote>q</blockquote><pre>c</pre>' +
+        '<table><tbody><tr><td style="text-align: center">a</td><td>b</td></tr></tbody></table>' +
+        '<p><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==" width="20" height="20"></p>',
+    );
+    const r = readDocx(writeDocx(d, page));
+    expect(r.lost).toEqual([]);
+    expect(root(r.html).querySelector('td')?.style.textAlign).toBe('center');
+  });
+});
+
+describe('bugs found by the random tester', () => {
+  const back = (html: string) => root(readDocx(writeDocx(root(html), defaultPage())).html);
+
+  it('keeps lists, line breaks and pictures where Word files lost them', () => {
+    expect(back('<ul><li>a<ul><li>b</li></ul>after</li></ul>').innerHTML).toBe('<ul><li>a<ul><li>b</li></ul></li><li>after</li></ul>');
+    expect(back('<table><tbody><tr><td>x<ul><li>one</li><li>two</li></ul>y</td></tr></tbody></table>').querySelector('td')?.innerHTML).toBe('x<ul><li>one</li><li>two</li></ul>y');
+    expect(back('<p><b>one<br></b>two</p>').querySelector('p')?.innerHTML).toContain('<br>');
+    const live = document.createElement('div');
+    live.innerHTML = '<p><strike>gone</strike></p>'; // what the Strikethrough button makes
+    expect(readDocx(writeDocx(live, defaultPage())).html).toContain('<s>gone</s>');
+  });
+
+  it('keeps alignment and spacing of list items and cells, and header rows', () => {
+    const li = back('<ul><li style="text-align: center; line-height: 2; margin-top: 20px">a</li></ul>').querySelector('li')!;
+    expect([li.style.textAlign, li.style.lineHeight, li.style.marginTop]).toEqual(['center', '2', '20px']);
+    expect(back('<table><tbody><tr><td style="text-align: right; line-height: 2">a</td></tr></tbody></table>').querySelector('td')?.style.lineHeight).toBe('2');
+    const cell = back('<table><tbody><tr><td style="text-align: center"><ul><li>a</li><li style="text-align: right">b</li></ul></td><td><ul><li style="text-align: center">c</li><li>d</li></ul></td></tr></tbody></table>');
+    expect(Array.from(cell.querySelectorAll('li')).map((x) => x.style.textAlign || x.closest('td')!.style.textAlign || 'left')).toEqual(['center', 'right', 'center', 'left']);
+    const t = back('<table><thead><tr><th>h</th></tr></thead><tbody><tr><td>x</td></tr></tbody></table>');
+    expect(t.querySelector('thead th')?.outerHTML).toBe('<th>h</th>');
+    expect(t.querySelector('tbody td')?.innerHTML).toBe('x');
+  });
+
+  it('makes uneven tables a full grid', () => {
+    const t = root('<table><tr><td rowspan="5">a</td><td colspan="999">b</td></tr><tr><td>c</td></tr><tr></tr></table>').querySelector('table')!;
+    expect(t.rows.length).toBe(2);
+    expect(t.rows[0].cells[0].rowSpan).toBe(2);
+    expect(t.rows[0].cells[1].colSpan).toBe(1);
+    const short = root('<table><tr><td>a</td><td>b</td></tr><tr><td>c</td></tr></table>').querySelector('table')!;
+    expect(short.rows[1].cells.length).toBe(2);
+  });
+
+  it('adds and deletes rows and columns across merged cells', () => {
+    const make = () => root('<table><tr><td rowspan="2">a</td><td>b</td></tr><tr><td>c</td></tr></table>').querySelector('table')!;
+    const text = (t: HTMLTableElement) => tableGrid(t).map((r) => r.map((c) => c?.textContent || '-').join('')).join('/');
+    let t = make();
+    insertRow(t, t.rows[0], true);
+    expect(text(t)).toBe('ab/a-/ac');
+    t = make();
+    insertColumn(t, 1);
+    expect(text(t)).toBe('a-b/a-c');
+    t = make();
+    deleteRow(t, t.rows[0]);
+    expect(text(t)).toBe('ac');
+    t = make();
+    deleteColumn(t, 0);
+    expect(text(t)).toBe('b/c');
+  });
+
+  it('cleans a document the same way twice', () => {
+    for (const h of ['<p><a href="#x"><b><p>x</p></b></a></p>', '<b><li>x<table><tr><td>y</td></tr></table></li></b>', '<blockquote><p>a</p><p>b</p></blockquote>', '<pre>\n\nx</pre>', '<ul><p>a</p><ul><li>b</li></ul>c</ul>']) {
+      const once = sanitizeHtml(h);
+      expect(sanitizeHtml(once)).toBe(once);
+    }
+    expect(sanitizeHtml('<blockquote><p>a</p><p>b</p></blockquote>')).toBe('<blockquote>a</blockquote><blockquote>b</blockquote>');
+  });
+
+  it('gives a clear error or opens what it can from a damaged file', () => {
+    const files = unzipSync(writeDocx(root('<p>hello</p>'), defaultPage()));
+    files['word/document.xml'] = strToU8(strFromU8(files['word/document.xml']).replace('<w:t', '< <w:t'));
+    expect(() => readDocx(zipSync(files))).not.toThrow();
   });
 });
 

@@ -2,6 +2,7 @@
 // Same subset as the docx writer: paragraphs, headings, title/subtitle, quote, code, runs, links,
 // lists, tables (with spans), images, page breaks, rules, alignment/indent/spacing, page setup,
 // header/footer text with page numbers.
+import { preText } from './structure';
 import { zipSync, strToU8 } from 'fflate';
 import { escText, esc } from './xml';
 import { type PageSetup } from './page';
@@ -292,7 +293,7 @@ export function writeOdt(root: HTMLElement, page: PageSetup, title = ''): Uint8A
       continue;
     }
     if (t === 'PRE') {
-      for (const line of (el.textContent ?? '').replace(/\n$/, '').split('\n')) {
+      for (const line of preText(el).split('\n')) {
         body += `<text:p text:style-name="${paraStyle(null, 'Preformatted_20_Text', ctx, pb.v)}">${odfText(line)}</text:p>`;
         pb.v = false;
       }

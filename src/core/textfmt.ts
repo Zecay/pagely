@@ -1,5 +1,6 @@
 // Plain text, Markdown and standalone HTML conversions. Export works on the editor DOM;
 // Markdown import produces HTML that still goes through the sanitizer.
+import { preText } from './structure';
 import { type PageSetup, pageDims } from './page';
 
 const escHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -56,7 +57,7 @@ export function toPlainText(root: HTMLElement): string {
     if (t === 'UL' || t === 'OL') out.push(listText(el, 0, false).join('\n'));
     else if (t === 'TABLE') out.push(Array.from((el as HTMLTableElement).rows).map((r) => Array.from(r.cells).map((c) => cellText(c, false)).join('\t')).join('\n'));
     else if (t === 'HR') out.push(el.classList.contains('pb') ? '\f' : '----------');
-    else if (t === 'PRE') out.push((el.textContent ?? '').replace(/\n$/, ''));
+    else if (t === 'PRE') out.push(preText(el));
     else out.push(inlineText(el));
   }
   return out.join('\n').replace(/\n?\f\n?/g, '\n\f\n');
@@ -122,7 +123,7 @@ export function toMarkdown(root: HTMLElement): string {
     else if (t === 'P' && el.classList.contains('subtitle')) out.push('*' + inlineMd(el).trim() + '*');
     else if (t === 'UL' || t === 'OL') out.push(listText(el, 0, true).join('\n'));
     else if (t === 'BLOCKQUOTE') out.push(inlineMd(el).split('\n').map((l) => '> ' + l).join('\n'));
-    else if (t === 'PRE') out.push('```\n' + (el.textContent ?? '').replace(/\n$/, '') + '\n```');
+    else if (t === 'PRE') out.push('```\n' + preText(el) + '\n```');
     else if (t === 'HR') out.push(el.classList.contains('pb') ? '<div style="page-break-after: always"></div>' : '---');
     else if (t === 'TABLE') {
       const rows = Array.from((el as HTMLTableElement).rows).map((r) => Array.from(r.cells).map((c) => cellText(c, true).replace(/\|/g, '\\|')));

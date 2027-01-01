@@ -91,6 +91,15 @@ export function canSaveInPlace(path: string | null): boolean {
   return !!path && (isTauri || handles.has(path));
 }
 
+/** True when both paths are the same file (in the browser every pick gets its own path, so handles are compared). */
+export async function isSameFile(a: string | null, b: string | null): Promise<boolean> {
+  if (!a || !b) return false;
+  if (isTauri) return a.replace(/\//g, '\\').toLowerCase() === b.replace(/\//g, '\\').toLowerCase();
+  if (a === b) return true;
+  const [x, y] = [handles.get(a), handles.get(b)];
+  return !!x && !!y && (await x.isSameEntry(y).catch(() => false));
+}
+
 function accept(filters: FileFilter[]): Record<string, string[]> {
   const mime: Record<string, string> = {
     docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',

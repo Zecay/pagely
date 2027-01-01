@@ -72,6 +72,7 @@ const defs: Record<string, string> = {
   open: P('M3 6h7l2 2h9v11H3z'),
   saveAs: P('M5 3h12l3 3v6M5 3v18h7') + P('M8 3v5h8V3') + P('M14 21l1-4 5-5 3 3-5 5z', 'a'),
   exportDoc: P('M6 3h9l4 4v6M6 3v18h8') + P('M15 18h7M19 15l3 3-3 3', 'a'),
+  home: P('M4 11l8-7 8 7M6.5 9.5V20h11V9.5') + P('M10 20v-6h4v6'),
   info: `<circle cx="12" cy="12" r="9"/>` + P('M12 11v6M12 7.5v.5'),
   close: P('M5 5l14 14M19 5L5 19'),
   minimize: P('M5 12h14'),

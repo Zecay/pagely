@@ -1,6 +1,7 @@
 // Rich Text Format (.rtf) writer: editor DOM -> RTF 1.9 (Word, WordPad, LibreOffice, TextEdit).
 // Lists are written as text markers with a hanging indent (not live Word lists); PNG and JPEG
 // pictures are embedded, other picture types are left out.
+import { preText } from './structure';
 import { type PageSetup } from './page';
 import { inheritRun, cssLenPx, cssColorToHex, headerFooterText, type RunProps } from './docx';
 
@@ -303,7 +304,7 @@ export function writeRtf(root: HTMLElement, page: PageSetup): Uint8Array {
     const [sn, pp, rp] = STYLES[key];
     const head = `${PARA}${sn ? `\\s${sn}` : ''}${'\\sa120\\sl276\\slmult1'}${pp}${paraProps(el)}${rp}`;
     if (t === 'PRE') {
-      for (const line of (el.textContent ?? '').replace(/\n$/, '').split('\n')) body += `${pbr()}${head} ${rtfText(line)}\\par\n`;
+      for (const line of preText(el).split('\n')) body += `${pbr()}${head} ${rtfText(line)}\\par\n`;
       continue;
     }
     body += `${pbr()}${head} ${inlineRtf(el, inheritRun(el, {}), ctx)}\\par\n`;

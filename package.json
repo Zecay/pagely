@@ -1,13 +1,14 @@
 {
   "name": "pagely",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "vitest run",
+    "fuzz": "node tests/fuzz/run.mjs",
     "tauri": "tauri",
     "build:web": "tsc --noEmit && vite build --mode web",
     "preview:web": "vite preview --outDir dist-web"

@@ -577,6 +577,7 @@ select {
 
 /* ---------------- the document ---------------- */
 #doc {
+  display: flow-root; /* with a 0 page margin the first heading's spacing must not push the whole document down */
   position: relative;
   outline: none;
   color: #1f1f1f;
@@ -861,6 +862,7 @@ button.sb-item:hover,
 .sb-btn {
   border: 0;
   background: transparent;
+  padding: 0;
   width: 20px;
   height: 20px;
   display: grid;
@@ -1083,6 +1085,13 @@ button.sb-item:hover,
   white-space: pre-wrap;
   line-height: 1.5;
 }
+.loss-list {
+  margin: 10px 0;
+  padding-left: 22px;
+  max-height: 40vh;
+  overflow: auto;
+  line-height: 1.6;
+}
 .form {
   display: flex;
   flex-wrap: wrap;
@@ -1191,6 +1200,11 @@ table.keys td.kbd {
   display: flex;
   flex-direction: column;
   padding: 8px 0;
+  overflow-y: auto;
+}
+.bs-back,
+.bs-item {
+  flex: none;
 }
 .bs-back,
 .bs-item {

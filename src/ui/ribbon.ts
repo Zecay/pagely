@@ -79,6 +79,14 @@ export function combo(width: number, title: string, list: () => string[], onPick
     menu?.remove();
     menu = null;
     document.removeEventListener('mousedown', outside, true);
+    document.removeEventListener('keydown', onEsc, true);
+  };
+  // opened with the arrow, the focus stays in the document
+  const onEsc = (e: KeyboardEvent) => {
+    if (e.key !== 'Escape' || document.activeElement === input) return;
+    e.preventDefault();
+    e.stopPropagation();
+    close();
   };
   const outside = (e: MouseEvent) => {
     if (menu && !menu.contains(e.target as Node) && !el.contains(e.target as Node)) close();
@@ -106,6 +114,7 @@ export function combo(width: number, title: string, list: () => string[], onPick
     menu.style.maxHeight = Math.max(160, maxH) + 'px';
     menu.querySelector('.sel')?.scrollIntoView({ block: 'center' });
     document.addEventListener('mousedown', outside, true);
+    document.addEventListener('keydown', onEsc, true);
   };
   arrow.addEventListener('click', open);
   input.addEventListener('focus', () => input.select());

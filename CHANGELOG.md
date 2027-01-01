@@ -1,6 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.3.0-alpha (2027-01-01)
+- Bug hunter for developers: `npm run fuzz` lets many random testers use Pagely at once in a hidden browser and shortens each bug it finds to a few steps.
+- Fixed: in Word files, text after a nested list could be lost, lists in table cells became plain text, a code block split into one block per line, and strikethrough made with the button was missing.
+- Fixed: in Word files, alignment, line spacing and paragraph spacing of list items, line spacing in table cells, and table header rows were lost when opened again.
+- Fixed: the View tab made the ribbon taller than the other tabs, so the page jumped; zoom buttons are centered; the File menu scrolls on short screens, and its first page is now called Home.
+- Fixed: Escape did not close the font and size lists when they were opened with the arrow.
+- Fixed: documents could change after saving and opening again, or after Undo and Redo (blank lines disappeared, paragraphs ended up inside lists or table cells).
+- Fixed: Undo needed several steps to take back the Format Painter, and did not fully take back Sort.
+- Fixed: adding or deleting rows and columns broke tables with merged cells; uneven tables are completed with empty cells.
+- Fixed: in long documents text slowly slid down and could end up in the bottom margin or between pages.
+- Fixed: with a top page margin of 0, a heading at the start pushed all text down against the drawn pages.
+- Fixed: pasting lists or tables into a list or a table cell glued their lines together.
+- Fixed: some damaged Word files showed an unclear error instead of opening.
+- Saving over a Word document now warns when it has content Pagely cannot keep (tracked changes, comments, footnotes, text boxes, equations, sections and more), lists what would go, and offers Save a Copy.
+- Fixed: text moved with Track Changes in Word disappeared when the document was opened.
+- Fixed: text alignment inside table cells was lost when opening a Word document.
 - More export formats (File > Export): Word Template (.dotx), OpenDocument Text (.odt), Rich Text Format (.rtf), Word XML Document (.xml) and Single File Web Page (.mht).
 - Opens Word templates (.dotx), macro files (.docm, .dotm, macros are not kept) and Word XML Documents (.xml) as new documents.
 - New Review tab: Spelling, Word Count and Read Aloud (Ctrl+Alt+Space, Esc stops), plus AutoCorrect switches.

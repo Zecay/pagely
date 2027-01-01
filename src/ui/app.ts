@@ -14,7 +14,7 @@ import { type Look, loadLook, saveLook, applyCss, isDark, preset, clone, palette
 import { Wallpaper } from './wallpaper';
 import { Studio } from './studio';
 
-const APP_VERSION = '0.2.0';
+const APP_VERSION = '0.3.0';
 
 type Format = 'pagely' | 'docx' | 'txt' | 'md' | 'html';
 /** Formats offered under File > Export only (Pagely does not open them, so they never become the document's format). */
@@ -25,6 +25,8 @@ interface DocState {
   path: string | null;
   format: Format;
   dirty: boolean;
+  /** What the Word file at `path` still contains that saving over it would remove. */
+  lost?: string[];
 }
 
 const FONTS = ['Aptos', 'Arial', 'Arial Black', 'Bahnschrift', 'Calibri', 'Calibri Light', 'Cambria', 'Candara', 'Comic Sans MS', 'Consolas', 'Constantia', 'Corbel', 'Courier New', 'Ebrima', 'Franklin Gothic Medium', 'Gabriola', 'Georgia', 'Impact', 'Lucida Console', 'Lucida Sans Unicode', 'Palatino Linotype', 'Segoe Print', 'Segoe Script', 'Segoe UI', 'Sitka Text', 'Sylfaen', 'Tahoma', 'Times New Roman', 'Trebuchet MS', 'Verdana'];
@@ -361,10 +363,9 @@ export class App {
           label: 'Show',
           rows: 'stack',
           ctls: [
-            [btn('outline', 'Navigation pane with the document headings', () => this.toggleOutline(), { label: 'Navigation pane', active: () => !this.el.side.hidden })],
+            [btn('outline', 'Navigation pane with the document headings', () => this.toggleOutline(), { label: 'Navigation pane', active: () => !this.el.side.hidden }), btn('pilcrow', 'Show/Hide formatting marks (¶)', () => this.toggleMarks(), { label: 'Formatting marks', active: () => ed.showMarks })],
             [btn('check', 'Underline misspelled words', () => this.toggleSpell(), { label: 'Spell check', active: () => ed.root.spellcheck })],
             [btn('wordCount', 'Word Count (Ctrl+Shift+C)', () => this.wordCountDialog(), { label: 'Word count' })],
-            [btn('pilcrow', 'Show/Hide formatting marks (¶)', () => this.toggleMarks(), { label: 'Formatting marks', active: () => ed.showMarks })],
           ],
         },
         {
@@ -1324,10 +1325,12 @@ export class App {
     let format: Format = 'pagely';
     const text = () => new TextDecoder().decode(bytes).replace(/^\ufeff/, '');
     let fromTemplate = false;
+    let lost: string[] = [];
     if (extn === 'docx' || extn === 'dotx' || extn === 'docm' || extn === 'dotm') {
       const r = readDocx(bytes);
       html = r.html;
       page = r.page;
+      lost = r.lost;
       format = 'docx';
       // templates and macro files open as a new document, so saving never overwrites them as plain .docx
       fromTemplate = extn !== 'docx';
@@ -1335,6 +1338,7 @@ export class App {
       const r = readFlatOpc(text());
       html = r.html;
       page = r.page;
+      lost = r.lost;
       format = 'docx';
       fromTemplate = true;
     } else if (extn === 'pagely') {
@@ -1352,8 +1356,9 @@ export class App {
       format = 'txt';
     } else throw new Error('Pagely cannot open this type of file.');
     const base = name.replace(/\.[^.]+$/, '');
-    this.loadContent(html, page, { name: base, path: fromTemplate ? null : path, format, dirty: false });
+    this.loadContent(html, page, { name: base, path: fromTemplate ? null : path, format, dirty: false, lost: fromTemplate ? [] : lost });
     if (extn === 'docm' || extn === 'dotm') toast('Opened as a new document. Pagely does not run or keep macros.');
+    else if (lost.length) toast('This document has content Pagely cannot keep. The original stays as it is until you save over it.');
     else if (fromTemplate) toast(`Opened as a new document. Save it as .docx or .pagely.`);
     if (format === 'txt' || format === 'md' || format === 'html') toast(`Opened as ${format.toUpperCase()}. Some formatting may not be kept when saving in this format.`);
   }
@@ -1384,16 +1389,52 @@ export class App {
       if (!n.data) empties.push(n);
     }
     empties.forEach((t) => t.remove());
-    for (const s of Array.from(c.querySelectorAll('span, b, i, u, s, sub, sup, a')).reverse()) if (!s.childNodes.length) s.remove();
+    for (const s of Array.from(c.querySelectorAll('strike'))) {
+      // the browser's Strikethrough command still makes this old tag
+      const n = document.createElement('s');
+      if (s.getAttribute('style')) n.setAttribute('style', s.getAttribute('style')!);
+      n.append(...Array.from(s.childNodes));
+      s.replaceWith(n);
+    }
+    for (const s of Array.from(c.querySelectorAll('span, b, strong, i, em, u, s, sub, sup, a, code, font')).reverse()) if (!s.childNodes.length) s.remove();
+    for (const b of Array.from(c.querySelectorAll(':is(p, h1, h2, h3, h4, blockquote, pre, li, td, th):empty'))) b.append(document.createElement('br')); // blank lines stay
     return c;
   }
 
   async save(): Promise<boolean> {
     if (!fs.canSaveInPlace(this.doc.path)) return this.saveAs();
-    return this.writeTo(this.doc.path!, this.doc.format);
+    const ok = await this.confirmLoss();
+    if (ok === 'copy') return this.saveAs('docx', `${this.doc.name} (copy)`);
+    return ok === 'save' && this.writeTo(this.doc.path!, this.doc.format);
   }
 
-  async saveAs(format?: Format): Promise<boolean> {
+  /** Before writing over a Word file with content Pagely cannot keep: says what goes and offers a copy. */
+  private confirmLoss(): Promise<'save' | 'copy' | 'cancel'> {
+    const lost = this.doc.lost ?? [];
+    if (!lost.length) return Promise.resolve('save');
+    return new Promise((resolve) => {
+      let result: 'save' | 'copy' | 'cancel' = 'cancel';
+      const pick = (r: typeof result) => () => {
+        result = r;
+      };
+      openDialog({
+        title: 'Some content will be lost',
+        content: h('div', { class: 'msg' },
+          h('div', { class: 'msg-text' }, `Saving over “${this.doc.name}” removes these from the file, because Pagely cannot keep them:`),
+          h('ul', { class: 'loss-list' }, ...lost.map((l) => h('li', {}, l))),
+          h('div', { class: 'msg-text' }, 'Save a copy to keep the original as it is.')),
+        width: 440,
+        buttons: [
+          { label: 'Save a Copy', primary: true, onClick: pick('copy') },
+          { label: 'Overwrite', onClick: pick('save') },
+          { label: 'Cancel', onClick: pick('cancel') },
+        ],
+        onClose: () => resolve(result),
+      });
+    });
+  }
+
+  async saveAs(format?: Format, name = this.doc.name): Promise<boolean> {
     const fmt: Format = format ?? (this.doc.format === 'pagely' || this.doc.format === 'docx' ? this.doc.format : 'docx');
     const filters: Record<Format, fs.FileFilter> = {
       docx: { name: 'Word Document', extensions: ['docx'] },
@@ -1403,7 +1444,7 @@ export class App {
       html: { name: 'Web Page', extensions: ['html'] },
     };
     const order: Format[] = [fmt, ...(['docx', 'pagely', 'txt', 'md', 'html'] as Format[]).filter((f) => f !== fmt)];
-    const path = await fs.pickSave(`${this.doc.name}.${fmt}`, format ? [filters[fmt]] : order.map((f) => filters[f]));
+    const path = await fs.pickSave(`${name}.${fmt}`, format ? [filters[fmt]] : order.map((f) => filters[f]));
     if (!path) return false;
     let real = path;
     let chosen = (fs.ext(path) as Format) || fmt;
@@ -1412,10 +1453,17 @@ export class App {
       real = path + '.' + fmt;
     }
     this.closeBackstage();
+    if (this.doc.lost?.length && (await fs.isSameFile(real, this.doc.path))) {
+      // the original was picked again
+      const c = await this.confirmLoss();
+      if (c === 'copy') return this.saveAs('docx', `${this.doc.name} (copy)`);
+      if (c === 'cancel') return false;
+    }
     const ok = await this.writeTo(real, chosen);
     if (ok && fs.canSaveInPlace(real)) {
       this.doc.path = real;
       this.doc.format = chosen;
+      this.doc.lost = []; // this file was written by Pagely
       this.doc.name = fs.baseName(real).replace(/\.[^.]+$/, '');
       fs.pushRecent(real);
       this.updateTitle();
@@ -1428,6 +1476,7 @@ export class App {
       await fs.writeBytes(path, this.encode(format));
       this.doc.dirty = false;
       this.dirtySinceAutosave = false;
+      if (path === this.doc.path) this.doc.lost = []; // gone from the file now, so no more warnings
       void fs.dataDelete('recovery.json');
       this.updateTitle();
       this.updateStatus();
@@ -1509,7 +1558,7 @@ export class App {
     back.addEventListener('click', () => this.closeBackstage());
     nav.append(back);
     const sections: [string, string, string, () => void][] = [
-      ['info', 'Info', 'info', () => this.bsHome(main)],
+      ['info', 'Home', 'home', () => this.bsHome(main)],
       ['new', 'New', 'newDoc', () => void this.newDoc()],
       ['open', 'Open', 'open', () => this.bsOpen(main)],
       ['save', 'Save', 'save', () => void this.save()],
@@ -1789,7 +1838,7 @@ export class App {
       const r = await messageBox('Document Recovery', `Pagely closed before “${name}” was saved (last change ${when}). Do you want to recover it?`, ['Recover', 'Discard']);
       if (r === 'Recover') {
         const fmt = (['pagely', 'docx', 'txt', 'md', 'html'] as Format[]).find((x) => x === v.doc?.format) ?? 'pagely';
-        this.loadContent(f.html, f.page, { name, path: typeof v.doc?.path === 'string' ? v.doc.path : null, format: fmt, dirty: true });
+        this.loadContent(f.html, f.page, { name, path: typeof v.doc?.path === 'string' ? v.doc.path : null, format: fmt, dirty: true, lost: Array.isArray(v.doc?.lost) ? v.doc.lost.filter((x: unknown) => typeof x === 'string') : [] });
         this.dirtySinceAutosave = true;
         return true;
       }

@@ -4,6 +4,7 @@
 // images, page breaks, alignment, indent, spacing, page size/margins, header/footer text.
 import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate';
 import { parseXml, child, kids, escText, esc, type XNode } from './xml';
+import { findLosses } from './docxloss';
 import { type PageSetup, defaultPage, normalizePage, SIZES } from './page';
 
 const TW = 15; // twips per CSS px (1440 / 96)
@@ -130,7 +131,7 @@ export function inheritRun(el: Element, p: RunProps): RunProps {
   if (t === 'B' || t === 'STRONG') q.b = true;
   if (t === 'I' || t === 'EM') q.i = true;
   if (t === 'U') q.u = true;
-  if (t === 'S') q.s = true;
+  if (t === 'S' || t === 'STRIKE') q.s = true;
   if (t === 'SUB') q.va = 'subscript';
   if (t === 'SUP') q.va = 'superscript';
   if (t === 'CODE') q.code = true;
@@ -204,6 +205,15 @@ function imageXml(img: HTMLImageElement, ctx: WriteCtx): string {
 }
 
 /** Inline content of a block as w:r / w:hyperlink xml. Nested lists/tables are skipped (handled by caller). */
+/** True when nothing follows `n` in its paragraph, item or cell (it may sit deep in inline elements). */
+function endsBlock(n: Node): boolean {
+  for (let e: Node | null = n; e; e = e.parentNode) {
+    if (e.nextSibling) return /^(UL|OL)$/.test(e.nextSibling.nodeName);
+    if (!e.parentNode || /^(P|H[1-4]|BLOCKQUOTE|PRE|LI|TD|TH|DIV)$/.test(e.parentNode.nodeName)) return true;
+  }
+  return true;
+}
+
 function inlineXml(node: Node, p: RunProps, ctx: WriteCtx): string {
   let out = '';
   for (let n = node.firstChild; n; n = n.nextSibling) {
@@ -217,7 +227,7 @@ function inlineXml(node: Node, p: RunProps, ctx: WriteCtx): string {
     if (t === 'UL' || t === 'OL' || t === 'TABLE') continue;
     if (t === 'BR') {
       // a trailing <br> only keeps an empty line open in the editor
-      if (el.nextSibling) out += '<w:r><w:br/></w:r>';
+      if (!endsBlock(el)) out += '<w:r><w:br/></w:r>';
       continue;
     }
     if (t === 'IMG') {
@@ -275,6 +285,7 @@ function paraPropsXml(el: HTMLElement | null, extra: { style?: string; num?: [nu
       if (ti) ind += ti > 0 ? ` w:firstLine="${Math.round(ti * TW)}"` : ` w:hanging="${Math.round(-ti * TW)}"`;
       x += `<w:ind${ind}/>`;
     }
+    if (extra.num && sp.some((s) => /before|after/.test(s))) x += '<w:contextualSpacing w:val="0"/>'; // the list style hides spacing between items
     const ta = st.textAlign;
     const jc = ta === 'center' ? 'center' : ta === 'right' ? 'right' : ta === 'justify' ? 'both' : ta === 'left' ? 'left' : '';
     if (jc) x += `<w:jc w:val="${jc}"/>`;
@@ -335,6 +346,9 @@ function listXml(list: HTMLElement, level: number, ctx: WriteCtx, numId: number 
   return out;
 }
 
+/** The shading Pagely draws behind header cells. */
+const HEAD_FILL = 'F2F4F7';
+
 function tableXml(t: HTMLTableElement, ctx: WriteCtx, textW: number): string {
   const rows = Array.from(t.rows);
   // grid size from the widest row (sum of colspans)
@@ -369,13 +383,30 @@ function tableXml(t: HTMLTableElement, ctx: WriteCtx, textW: number): string {
       const span = Math.min(c.colSpan || 1, cols - g);
       const rs = c.rowSpan || 1;
       if (rs > 1) pending[g] = { left: rs - 1, span };
-      const bg = cssColorToHex(c.style.backgroundColor || '');
       const head = c.tagName === 'TH';
-      const runs = inlineXml(c, inheritRun(c, head ? { b: true } : {}), ctx);
-      // nested lists inside cells become plain paragraphs
-      let extra = '';
-      for (const l of Array.from(c.querySelectorAll(':scope > ul, :scope > ol'))) extra += listXml(l as HTMLElement, 0, ctx, null, { v: false });
-      x += `<w:tc><w:tcPr><w:tcW w:w="${colW * span}" w:type="dxa"/>${span > 1 ? `<w:gridSpan w:val="${span}"/>` : ''}${rs > 1 ? '<w:vMerge w:val="restart"/>' : ''}${bg ? `<w:shd w:val="clear" w:color="auto" w:fill="${bg}"/>` : ''}</w:tcPr><w:p>${paraPropsXml(c, {})}${runs}</w:p>${extra}</w:tc>`;
+      const bg = cssColorToHex(c.style.backgroundColor || '') ?? (head ? HEAD_FILL : null);
+      // a cell is a sequence of text and lists; each text part is one paragraph
+      let content = '';
+      let part: HTMLElement | null = null;
+      const closePart = () => {
+        if (part) content += `<w:p>${paraPropsXml(c, {})}${inlineXml(part, inheritRun(c, head ? { b: true } : {}), ctx)}</w:p>`;
+        part = null;
+      };
+      for (const n of Array.from(c.childNodes)) {
+        if (n.nodeName === 'UL' || n.nodeName === 'OL') {
+          closePart();
+          // items look like their cell unless they say otherwise; Word needs that on each one
+          const list = n.cloneNode(true) as HTMLElement;
+          for (const li of Array.from(list.querySelectorAll('li'))) {
+            li.style.textAlign ||= c.style.textAlign;
+            li.style.lineHeight ||= c.style.lineHeight;
+          }
+          content += listXml(list, 0, ctx, null, { v: false });
+        } else (part ??= c.cloneNode(false) as HTMLElement).append(n.cloneNode(true));
+      }
+      closePart();
+      content ||= '<w:p/>';
+      x += `<w:tc><w:tcPr><w:tcW w:w="${colW * span}" w:type="dxa"/>${span > 1 ? `<w:gridSpan w:val="${span}"/>` : ''}${rs > 1 ? '<w:vMerge w:val="restart"/>' : ''}${bg ? `<w:shd w:val="clear" w:color="auto" w:fill="${bg}"/>` : ''}</w:tcPr>${content}</w:tc>`;
       g += span;
     }
     x += '</w:tr>';
@@ -511,12 +542,9 @@ function docxParts(root: HTMLElement, page: PageSetup, kind: DocxKind): Record<s
     if (t === 'P' && el.classList.contains('title')) style = 'Title';
     if (t === 'P' && el.classList.contains('subtitle')) style = 'Subtitle';
     if (t === 'PRE') {
-      // one paragraph per line keeps code readable in Word
-      const lines = (el.textContent ?? '').replace(/\n$/, '').split('\n');
-      for (const line of lines) {
-        body += `<w:p>${paraPropsXml(null, { style: 'Code', pageBreakBefore: pb.v })}${textRun(line, {})}</w:p>`;
-        pb.v = false;
-      }
+      // one paragraph with line breaks, so a code block stays one block when it is opened again
+      body += `<w:p>${paraPropsXml(el, { style: 'Code', pageBreakBefore: pb.v })}${inlineXml(el, {}, ctx)}</w:p>`;
+      pb.v = false;
       continue;
     }
     body += `<w:p>${paraPropsXml(el, { style, pageBreakBefore: pb.v })}${inlineXml(el, inheritRun(el, {}), ctx)}</w:p>`;
@@ -582,6 +610,12 @@ const escHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').re
 const attr = (n: XNode | undefined, a: string): string | undefined => n?.attrs['w:' + a] ?? n?.attrs[a];
 const onOff = (n: XNode | undefined): boolean => !!n && !['0', 'false', 'off'].includes(attr(n, 'val') ?? 'true');
 
+export interface DocxResult {
+  html: string;
+  page: PageSetup;
+  lost: string[]; // what the file has that Pagely cannot keep, in words for the user
+}
+
 interface ReadCtx {
   files: Record<string, Uint8Array>;
   rels: Record<string, { target: string; external: boolean }>;
@@ -625,7 +659,8 @@ function wrapRun(text: string, rpr: XNode | undefined): string {
   return s;
 }
 
-function imageFromDrawing(d: XNode, ctx: ReadCtx): string {
+/** The picture file a drawing shows, or null when there is none Pagely can read. */
+function drawingPicture(d: XNode, ctx: Pick<ReadCtx, 'files' | 'rels'>): { bytes: Uint8Array; mime: string; cx: number; cy: number } | null {
   // find a:blip r:embed and wp:extent anywhere below
   let rid = '';
   let cx = 0;
@@ -640,13 +675,19 @@ function imageFromDrawing(d: XNode, ctx: ReadCtx): string {
   };
   walk(d);
   const rel = ctx.rels[rid];
-  if (!rel || rel.external) return '';
+  if (!rel || rel.external) return null;
   const path = resolvePath('word/', rel.target);
   const bytes = ctx.files[path];
-  if (!bytes) return '';
+  if (!bytes) return null;
   const extn = (path.split('.').pop() ?? '').toLowerCase();
   const mime = extn === 'jpg' || extn === 'jpeg' ? 'jpeg' : ['png', 'gif', 'bmp', 'webp'].includes(extn) ? extn : '';
-  if (!mime) return '';
+  return mime ? { bytes, mime, cx, cy } : null;
+}
+
+function imageFromDrawing(d: XNode, ctx: ReadCtx): string {
+  const pic = drawingPicture(d, ctx);
+  if (!pic) return '';
+  const { bytes, mime, cx, cy } = pic;
   let bin = '';
   for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   const w = cx ? Math.round(cx / EMU) : 0;
@@ -712,11 +753,12 @@ function paraInline(p: XNode, ctx: ReadCtx, out: ParaOut, styleRpr?: XNode): str
         const rel = ctx.rels[n.attrs['r:id'] ?? ''];
         const href = rel?.external ? rel.target : n.attrs['w:anchor'] ? '#' + n.attrs['w:anchor'] : '';
         const inner = runs(n.children, href);
+        if (!inner) continue;
         r += href && /^(https?:|mailto:|#)/i.test(href) ? `<a href="${escHtml(href)}">${inner}</a>` : inner;
-      } else if (['smartTag', 'sdt', 'sdtContent', 'ins', 'customXml', 'fldSimple', 'bdo', 'dir'].includes(n.tag)) {
+      } else if (['smartTag', 'sdt', 'sdtContent', 'ins', 'moveTo', 'customXml', 'fldSimple', 'bdo', 'dir'].includes(n.tag)) {
         r += runs(n.children, linkHref);
       }
-      // w:del (deleted text in tracked changes), bookmarks, proofErr are skipped
+      // w:del and w:moveFrom (deleted text and the old place of moved text), bookmarks, proofErr are skipped
     }
     return r;
   };
@@ -755,6 +797,16 @@ function paraStyleAttr(ppr: XNode | undefined): string[] {
   return css;
 }
 
+function isHeadRow(tr: XNode): boolean {
+  const mark = child(child(tr, 'trPr'), 'tblHeader');
+  if (!mark || !onOff(mark)) return false;
+  const bold = (n: XNode): boolean => {
+    if (n.tag === 'r' && child(n, 't')) return onOff(child(child(n, 'rPr'), 'b'));
+    return n.children.every(bold);
+  };
+  return kids(tr, 'tc').every((tc) => !!attr(child(child(tc, 'tcPr'), 'shd'), 'fill') && bold(tc));
+}
+
 function tableHtml(tbl: XNode, ctx: ReadCtx): string {
   const rows = kids(tbl, 'tr');
   // first pass: grid positions and vMerge spans
@@ -782,16 +834,31 @@ function tableHtml(tbl: XNode, ctx: ReadCtx): string {
       }
     }
   }
-  let h = '<table><tbody>';
-  for (const cells of grid) {
+  // header rows: repeated on each page, bold and shaded, as Pagely writes them (others would change their look)
+  let heads = 0;
+  while (heads < rows.length - 1 && isHeadRow(rows[heads])) heads++;
+  if (grid.slice(0, heads).some((cells, r) => cells.some((c) => r + c.rowspan > heads))) heads = 0;
+  let h = heads ? '<table><thead>' : '<table><tbody>';
+  for (const [r, cells] of grid.entries()) {
+    const head = r < heads;
+    if (heads && r === heads) h += '</thead><tbody>';
     h += '<tr>';
     for (const c of cells) {
       if (c.vm === 'continue') continue;
       const pr = child(c.node, 'tcPr');
       const fill = attr(child(pr, 'shd'), 'fill');
-      const style = fill && /^[0-9a-f]{6}$/i.test(fill) && fill.toLowerCase() !== 'ffffff' ? ` style="background-color: #${fill.toLowerCase()}"` : '';
-      const inner = blocksHtml(c.node.children, ctx, true);
-      h += `<td${c.span > 1 ? ` colspan="${c.span}"` : ''}${c.rowspan > 1 ? ` rowspan="${c.rowspan}"` : ''}${style}>${inner}</td>`;
+      // the cell takes the look of its first text line, or what all its list items share
+      const paras = kids(c.node, 'p').map((p) => child(p, 'pPr'));
+      const texts = paras.filter((p) => !child(p, 'numPr'));
+      const looks = (texts.length ? texts.slice(0, 1) : paras).map((p) => paraStyleAttr(p).filter((d) => /^(text-align|line-height)/.test(d)));
+      const shared = (looks[0] ?? []).filter((d) => looks.every((l) => l.includes(d)));
+      const cellCss = [...shared];
+      if (fill && /^[0-9a-f]{6}$/i.test(fill) && fill.toLowerCase() !== 'ffffff' && !(head && fill.toUpperCase() === HEAD_FILL)) cellCss.push(`background-color: #${fill.toLowerCase()}`);
+      const style = cellCss.length ? ` style="${cellCss.join('; ')}"` : '';
+      let inner = blocksHtml(c.node.children, ctx, true, shared);
+      if (head) inner = inner.replace(/<\/?b>/g, ''); // header cells are bold by themselves
+      const tag = head ? 'th' : 'td';
+      h += `<${tag}${c.span > 1 ? ` colspan="${c.span}"` : ''}${c.rowspan > 1 ? ` rowspan="${c.rowspan}"` : ''}${style}>${inner}</${tag}>`;
     }
     h += '</tr>';
   }
@@ -799,7 +866,7 @@ function tableHtml(tbl: XNode, ctx: ReadCtx): string {
 }
 
 /** Converts body-level nodes (w:p, w:tbl, w:sdt) to HTML, grouping numbered paragraphs into lists. */
-function blocksHtml(nodes: XNode[], ctx: ReadCtx, inCell = false): string {
+function blocksHtml(nodes: XNode[], ctx: ReadCtx, inCell = false, cellLook: string[] = []): string {
   let html = '';
   // open list stack: [tag, ilvl]
   const stack: { tag: 'ul' | 'ol'; lvl: number; numId: string }[] = [];
@@ -809,11 +876,13 @@ function blocksHtml(nodes: XNode[], ctx: ReadCtx, inCell = false): string {
   const closeAll = () => {
     while (stack.length) html += `</li></${stack.pop()!.tag}>`;
   };
+  // inside a cell, paragraphs are lines; after a list the next line starts by itself
+  const lineBreak = () => (html && !/<\/[uo]l>$/.test(html) ? '<br>' : '');
   const flat: XNode[] = [];
   const flatten = (ns: XNode[]) => {
     for (const n of ns) {
       if (n.tag === 'sdt') flatten(kids(n, 'sdtContent').flatMap((c) => c.children));
-      else if (n.tag === 'customXml' || n.tag === 'ins') flatten(n.children);
+      else if (n.tag === 'customXml' || n.tag === 'ins' || n.tag === 'moveTo') flatten(n.children);
       else flat.push(n);
     }
   };
@@ -829,7 +898,7 @@ function blocksHtml(nodes: XNode[], ctx: ReadCtx, inCell = false): string {
             .map((tc) => blocksHtml(tc.children, ctx, true))
             .filter((s) => s)
             .join(' ');
-          if (line) html += (html ? '<br>' : '') + line;
+          if (line) html += lineBreak() + line;
         }
       }
       continue;
@@ -840,6 +909,9 @@ function blocksHtml(nodes: XNode[], ctx: ReadCtx, inCell = false): string {
     const kind = ctx.styleKind[styleId] ?? '';
     const out: ParaOut = { html: '', pageBreakAfter: false, pageBreakBefore: onOff(child(ppr, 'pageBreakBefore')) };
     const inner = paraInline(n, ctx, out, ctx.styleRun[styleId]);
+    // a paragraph deleted or moved away with Track Changes leaves nothing behind
+    const mark = child(ppr, 'rPr');
+    if (!inner && !out.pageBreakAfter && !out.pageBreakBefore && (child(mark, 'del') || child(mark, 'moveFrom'))) continue;
     const css = paraStyleAttr(ppr);
     if (!kind || kind === 'quote') css.push(...ctx.baseCss);
     const styleAttr = css.length ? ` style="${escHtml(css.join('; '))}"` : '';
@@ -849,11 +921,16 @@ function blocksHtml(nodes: XNode[], ctx: ReadCtx, inCell = false): string {
     }
     const numPr = child(ppr, 'numPr');
     const numId = attr(child(numPr, 'numId'), 'val');
-    if (numId && numId !== '0' && !inCell) {
+    if (numId && numId !== '0') {
       const lvl = Math.min(8, Number(attr(child(numPr, 'ilvl'), 'val')) || 0);
       const f = ctx.numFmt(numId, lvl);
       const tag: 'ul' | 'ol' = f.ordered ? 'ol' : 'ul';
-      const liStyle = ctx.baseCss.length ? ` style="${escHtml(ctx.baseCss.join('; '))}"` : '';
+      const ctxSp = child(ppr, 'contextualSpacing');
+      const tight = ctxSp ? onOff(ctxSp) : styleId === 'ListParagraph'; // Word ignores the spacing between such items
+      const own = paraStyleAttr(ppr).filter((d) => !tight || !/^margin-(top|bottom)/.test(d));
+      if (cellLook.some((d) => d.startsWith('text-align')) && !own.some((d) => d.startsWith('text-align'))) own.push('text-align: left'); // not the cell's alignment
+      const liCss = [...ctx.baseCss, ...own.filter((d) => !cellLook.includes(d))];
+      const liStyle = liCss.length ? ` style="${escHtml(liCss.join('; '))}"` : '';
       closeTo(lvl);
       const top = stack[stack.length - 1];
       if (top && top.lvl === lvl && (top.tag !== tag || (tag === 'ol' && top.numId !== numId && lvl === 0))) {
@@ -868,7 +945,7 @@ function blocksHtml(nodes: XNode[], ctx: ReadCtx, inCell = false): string {
         stack.push({ tag, lvl, numId });
         html += `<li${liStyle}>${inner || '<br>'}`;
       } else html += `</li><li${liStyle}>${inner || '<br>'}`;
-      if (out.pageBreakAfter) {
+      if (out.pageBreakAfter && !inCell) {
         closeAll();
         html += '<hr class="pb">';
       }
@@ -895,7 +972,7 @@ function blocksHtml(nodes: XNode[], ctx: ReadCtx, inCell = false): string {
     else if (kind === 'subtitle') cls = ' class="subtitle"';
     else if (kind === 'quote') tag = 'blockquote';
     else if (kind === 'code') tag = 'pre';
-    if (inCell) html += (html ? '<br>' : '') + inner;
+    if (inCell) html += lineBreak() + inner;
     else html += `<${tag}${cls}${styleAttr}>${inner || '<br>'}</${tag}>`;
     if (out.pageBreakAfter && !inCell) html += '<hr class="pb">';
   }
@@ -944,7 +1021,7 @@ function hfText(xml: string): string {
 }
 
 /** Reads a Word XML Document (Flat OPC): the parts of a .docx inside one XML file. */
-export function readFlatOpc(src: string): { html: string; page: PageSetup } {
+export function readFlatOpc(src: string): DocxResult {
   if (!/<(\w+:)?package\b/.test(src) || !/<(\w+:)?part\b/.test(src)) throw new Error('This XML file is not a Word XML Document.');
   const files: Record<string, Uint8Array> = {};
   let total = 0;
@@ -972,7 +1049,7 @@ export function readFlatOpc(src: string): { html: string; page: PageSetup } {
   return readDocxFiles(files);
 }
 
-export function readDocx(bytes: Uint8Array): { html: string; page: PageSetup } {
+export function readDocx(bytes: Uint8Array): DocxResult {
   let total = 0;
   let files: Record<string, Uint8Array>;
   try {
@@ -989,7 +1066,7 @@ export function readDocx(bytes: Uint8Array): { html: string; page: PageSetup } {
   return readDocxFiles(files);
 }
 
-function readDocxFiles(files: Record<string, Uint8Array>): { html: string; page: PageSetup } {
+function readDocxFiles(files: Record<string, Uint8Array>): DocxResult {
   const text = (p: string) => (files[p] ? strFromU8(files[p]) : undefined);
   const rootRels = readRels(text('_rels/.rels'));
   const mainTarget = Object.values(rootRels).find((r) => /document(2)?\.xml$/.test(r.target))?.target ?? 'word/document.xml';
@@ -1060,6 +1137,7 @@ function readDocxFiles(files: Record<string, Uint8Array>): { html: string; page:
   const body = child(docRoot, 'body');
   const html = blocksHtml(body?.children ?? [], ctx);
 
+  const hfParts: XNode[] = [];
   // page setup from the last section
   const page = defaultPage();
   const sect = child(body, 'sectPr');
@@ -1090,6 +1168,7 @@ function readDocxFiles(files: Record<string, Uint8Array>): { html: string; page:
     };
     const hx = href('headerReference');
     const fx = href('footerReference');
+    for (const x of [hx, fx]) if (x) hfParts.push(parseXml(x));
     if (hx) page.header = hfText(hx);
     if (fx) page.footer = hfText(fx);
     // a footer that is only a page number maps to the page-number option
@@ -1101,5 +1180,14 @@ function readDocxFiles(files: Record<string, Uint8Array>): { html: string; page:
       page.pageNumbers = 'top-right';
     }
   }
-  return { html, page: normalizePage(page) };
+  const settingsXml = text(base + 'settings.xml');
+  const lost = findLosses({
+    doc: docRoot,
+    styles: stylesXml ? parseXml(stylesXml) : undefined,
+    settings: settingsXml ? parseXml(settingsXml) : undefined,
+    styleKind,
+    headersFooters: hfParts,
+    canReadPicture: (d) => !!drawingPicture(d, { files, rels }),
+  });
+  return { html, page: normalizePage(page), lost };
 }

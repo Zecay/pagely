@@ -2,6 +2,8 @@
 // Keeps a small whitelist of tags, attributes and CSS properties and returns clean,
 // normalized HTML whose top level only holds block elements. Needs a DOM (browser or jsdom).
 
+import { fixStructure, squareTable } from './structure';
+
 const BLOCK = new Set(['P', 'H1', 'H2', 'H3', 'H4', 'BLOCKQUOTE', 'PRE', 'UL', 'OL', 'TABLE', 'HR']);
 const INLINE = new Set(['A', 'B', 'STRONG', 'I', 'EM', 'U', 'S', 'SUB', 'SUP', 'SPAN', 'BR', 'IMG', 'CODE']);
 const RENAME: Record<string, string> = { STRIKE: 'S', DEL: 'S', INS: 'U', H5: 'H4', H6: 'H4', FONT: 'SPAN', MARK: 'SPAN', TT: 'CODE', KBD: 'CODE', SMALL: 'SPAN', BIG: 'SPAN', CITE: 'I', DFN: 'I', VAR: 'I', ADDRESS: 'P', CENTER: 'P', FIGCAPTION: 'P', CAPTION: 'P', DT: 'P', DD: 'P' };
@@ -200,107 +202,18 @@ function hasBlockChild(el: Element): boolean {
   return false;
 }
 
-const isBlockEl = (n: Node): boolean => n.nodeType === 1 && BLOCK.has((n as Element).tagName);
-
-/** Moves blocks out of paragraphs/headings and inline runs into paragraphs, so the top level is all blocks. */
+/** Brings the cleaned tree into the document's structure (see structure.ts). */
 function normalize(root: HTMLElement, doc: Document): void {
-  // 1) lift blocks nested inside P/H*/inline elements
-  const lift = (parent: HTMLElement) => {
-    for (const el of Array.from(parent.querySelectorAll('p, h1, h2, h3, h4, a, b, strong, i, em, u, s, sub, sup, span, code'))) {
-      const inner = Array.from(el.children).filter((c) => BLOCK.has(c.tagName));
-      if (!inner.length || !el.parentNode) continue;
-      // split el around each block child
-      let cur = el.cloneNode(false) as HTMLElement;
-      const parts: Node[] = [];
-      for (const c of Array.from(el.childNodes)) {
-        if (isBlockEl(c)) {
-          if (cur.childNodes.length) parts.push(cur);
-          parts.push(c);
-          cur = el.cloneNode(false) as HTMLElement;
-        } else cur.appendChild(c);
-      }
-      if (cur.childNodes.length) parts.push(cur);
-      el.replaceWith(...parts);
-    }
-  };
-  lift(root);
   buildWordLists(root, doc);
-  // 2) wrap top-level inline runs in <p>
-  let run: Node[] = [];
-  const flush = (before: Node | null) => {
-    if (!run.length) return;
-    const meaningful = run.some((n) => (n.nodeType === 3 ? (n as Text).data.trim() !== '' : true));
-    if (meaningful) {
-      const p = doc.createElement('p');
-      root.insertBefore(p, before);
-      for (const n of run) p.appendChild(n);
-    } else for (const n of run) n.parentNode?.removeChild(n);
-    run = [];
-  };
-  for (const n of Array.from(root.childNodes)) {
-    if (isBlockEl(n) || (n.nodeType === 1 && (n as Element).tagName === 'LI')) {
-      flush(n);
-      if ((n as Element).tagName === 'LI') {
-        const ul = doc.createElement('ul');
-        root.insertBefore(ul, n);
-        ul.appendChild(n);
-      }
-    } else run.push(n);
-  }
-  flush(null);
-  // 3) structural fixes
-  for (const li of Array.from(root.querySelectorAll('li'))) {
-    const p = li.parentElement;
-    if (p && p.tagName !== 'UL' && p.tagName !== 'OL') {
-      const ul = doc.createElement('ul');
-      li.replaceWith(ul);
-      ul.appendChild(li);
-    }
-  }
-  for (const list of Array.from(root.querySelectorAll('ul, ol'))) {
-    for (const c of Array.from(list.childNodes)) {
-      if (c.nodeType === 1 && ((c as Element).tagName === 'UL' || (c as Element).tagName === 'OL')) {
-        // a nested list directly inside a list: attach to previous li
-        const prev = (c as Element).previousElementSibling;
-        if (prev && prev.tagName === 'LI') prev.appendChild(c);
-        else {
-          const li = doc.createElement('li');
-          list.insertBefore(li, c);
-          li.appendChild(c);
-        }
-      } else if (c.nodeType !== 1 || (c as Element).tagName !== 'LI') {
-        if (c.nodeType === 3 && !(c as Text).data.trim()) {
-          c.remove();
-          continue;
-        }
-        const li = doc.createElement('li');
-        list.insertBefore(li, c);
-        li.appendChild(c);
-      }
-    }
-    if (!list.querySelector('li')) list.remove();
-  }
   for (const t of Array.from(root.querySelectorAll('table'))) fixTable(t, doc);
-  // paragraphs inside list items and cells are unwrapped into line breaks for a simpler structure
-  for (const host of Array.from(root.querySelectorAll('li, td, th'))) {
-    const ps = Array.from(host.children).filter((c) => c.tagName === 'P' || /^H[1-4]$/.test(c.tagName));
-    ps.forEach((p, i) => {
-      const frag = doc.createDocumentFragment();
-      while (p.firstChild) frag.appendChild(p.firstChild);
-      const style = p.getAttribute('style');
-      if (style && host.tagName !== 'LI' && !host.getAttribute('style')) host.setAttribute('style', style);
-      const next = p.nextSibling;
-      p.replaceWith(frag);
-      if (i < ps.length - 1 || (next && next.nodeType === 1 && !BLOCK.has((next as Element).tagName))) next?.parentNode?.insertBefore(doc.createElement('br'), next);
-    });
-  }
-  // zero-height empty blocks (e.g. from `<p></p>` in pasted HTML) are dropped
-  for (const el of Array.from(root.querySelectorAll('p, h1, h2, h3, h4, blockquote'))) if (!el.childNodes.length) el.remove();
-  // drop empty inline wrappers
+  fixStructure(root);
+  // drop empty inline wrappers, then blocks left with nothing in them (e.g. `<p></p>` in pasted HTML)
   for (const el of Array.from(root.querySelectorAll('span, b, strong, i, em, u, s, sub, sup, a, code')).reverse()) {
     if (!el.childNodes.length) el.remove();
     else if (el.tagName === 'SPAN' && !el.getAttribute('style')) el.replaceWith(...Array.from(el.childNodes));
   }
+  for (const el of Array.from(root.querySelectorAll('p, h1, h2, h3, h4, blockquote'))) if (!el.childNodes.length) el.remove();
+  for (const t of Array.from(root.querySelectorAll('table'))) squareTable(t);
 }
 
 /** Groups consecutive Word list paragraphs (li[data-mso="level:kind"]) into nested lists. */
@@ -362,19 +275,10 @@ function fixTable(t: HTMLTableElement, doc: Document): void {
     for (const c of Array.from(sec.childNodes)) if (c.nodeType !== 1 || (c as Element).tagName !== 'TR') c.remove();
     for (const tr of Array.from(sec.children)) {
       for (const c of Array.from(tr.childNodes)) if (c.nodeType !== 1 || !['TD', 'TH'].includes((c as Element).tagName)) c.remove();
-      if (!tr.children.length) tr.remove();
     }
     if (!sec.children.length) sec.remove();
   }
-  if (!t.querySelector('tr')) t.remove();
-  // nested tables are flattened to text (simpler editing and docx export)
-  for (const inner of Array.from(t.querySelectorAll('td table, th table'))) {
-    const p = doc.createElement('span');
-    p.textContent = Array.from(inner.querySelectorAll('tr'))
-      .map((r) => Array.from(r.children).map((c) => c.textContent?.trim()).join('\t'))
-      .join(' / ');
-    inner.replaceWith(p);
-  }
+  if (!t.querySelector('td, th')) t.remove();
 }
 
 /** Cleans arbitrary HTML into editor-safe HTML. */

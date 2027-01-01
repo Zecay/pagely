@@ -87,7 +87,12 @@ export function parseXml(src: string): XNode {
     let body = src.slice(lt + 1, j);
     const selfClose = body.endsWith('/');
     if (selfClose) body = body.slice(0, -1);
-    const m = /^([^\s/>]+)/.exec(body)!;
+    const m = /^([^\s/>]+)/.exec(body);
+    if (!m) {
+      // a stray "<" in a damaged file
+      i = lt + 1;
+      continue;
+    }
     const node: XNode = { tag: local(m[1]), attrs: {}, children: [], text: '' };
     const attrRe = /([^\s=]+)\s*=\s*("([^"]*)"|'([^']*)')/g;
     let am: RegExpExecArray | null;

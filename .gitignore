@@ -9,3 +9,4 @@ Pagely.exe
 build.log
 .claude/
 pagely-reference/
+tests/fuzz/report.json

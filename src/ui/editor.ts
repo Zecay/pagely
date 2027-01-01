@@ -4,6 +4,7 @@
 // are unaffected. Undo is our own snapshot stack (HTML + caret offsets).
 import { type PageSetup, pageDims } from '../core/page';
 import { sanitizeHtml, textToHtml } from '../core/sanitize';
+import { deleteColumn, deleteRow, fixStructure, insertColumn, insertRow, squareTable, tableGrid } from '../core/structure';
 import { fontSizePt } from '../core/docx';
 
 export const BLOCK_SEL = 'p, h1, h2, h3, h4, blockquote, pre, li, td, th';
@@ -42,6 +43,7 @@ export function blockKey(el: Element | null): string {
 }
 
 const isAtom = (n: Node) => n.nodeType === 1 && ['BR', 'IMG', 'HR'].includes((n as Element).tagName);
+const escapeText = (t: string) => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const isBlockNode = (n: Node) => n.nodeType === 1 && /^(P|H[1-4]|BLOCKQUOTE|PRE|LI|TD|TH|UL|OL|TABLE|TBODY|THEAD|TR)$/.test((n as Element).tagName);
 
 export class Editor {
@@ -116,93 +118,27 @@ export class Editor {
     return this.root.innerHTML;
   }
 
+  private tableSizes = new WeakMap<HTMLTableElement, string>();
+
   /** Keeps at least one paragraph and a trailing paragraph after a final table / rule. */
   private ensureContent(): void {
     const r = this.root;
     if (!r.firstChild) r.innerHTML = '<p><br></p>';
     const s = getSelection();
     const keep = s && s.rangeCount ? [s.anchorNode, s.anchorOffset, s.focusNode, s.focusOffset] as const : null;
-    let moved = false;
-    // stray top-level text or inline nodes (can happen after some native edits)
-    for (const n of Array.from(r.childNodes)) {
-      if (n.nodeType === 3 && !(n as Text).data.trim()) {
-        if (n.parentNode === r && (r.childNodes.length > 1)) n.remove();
-        continue;
-      }
-      if (n.nodeType === 3 || (n.nodeType === 1 && !isBlockNode(n) && (n as Element).tagName !== 'HR' && (n as Element).tagName !== 'DIV')) {
-        const p = document.createElement('p');
-        r.insertBefore(p, n);
-        p.append(n);
-        moved = true;
-      } else if (n.nodeType === 1 && (n as Element).tagName === 'DIV') {
-        const p = document.createElement('p');
-        while (n.firstChild) p.append(n.firstChild);
-        (n as Element).replaceWith(p);
-        moved = true;
-      }
+    const moved = fixStructure(r);
+    // an empty block has no height and is dropped when the file is opened again: keep its line open
+    for (const b of Array.from(r.querySelectorAll(':is(p, h1, h2, h3, h4, blockquote, pre, li, td, th):empty'))) b.append(document.createElement('br'));
+    // deleting across cells can leave rows short or merges sticking out; only tables that changed are checked
+    for (const t of Array.from(r.querySelectorAll('table'))) {
+      const shape = () => `${t.tHead?.rows.length ?? 0}/` + Array.from(t.rows).map((x) => Array.from(x.cells).map((c) => (c.colSpan > 1 || c.rowSpan > 1 ? `${c.colSpan}x${c.rowSpan}` : 1)).join()).join('/');
+      const size = shape();
+      if (this.tableSizes.get(t) === size) continue;
+      if (t.querySelector('td, th')) squareTable(t);
+      else t.remove();
+      this.tableSizes.set(t, shape());
     }
-    // Chromium's indent puts a list directly inside a list: move it into the previous item
-    for (const l of Array.from(r.querySelectorAll(':scope ul > ul, :scope ul > ol, :scope ol > ul, :scope ol > ol, ul > ul, ul > ol, ol > ul, ol > ol'))) {
-      const prev = l.previousElementSibling;
-      if (prev && prev.tagName === 'LI') prev.append(l);
-      else {
-        const li = document.createElement('li');
-        l.before(li);
-        li.append(l);
-      }
-      moved = true;
-    }
-    // loose text or inline elements directly in a list go into a list item (Chromium's list commands can hang on them)
-    for (const list of Array.from(r.querySelectorAll('ul, ol'))) {
-      let li: HTMLElement | null = null;
-      for (const c of Array.from(list.childNodes)) {
-        if (c.nodeType === 1 && /^(LI|UL|OL)$/.test((c as Element).tagName)) {
-          li = null;
-          continue;
-        }
-        if (c.nodeType === 3 && !(c as Text).data.trim() && !li) {
-          c.remove();
-          continue;
-        }
-        if (!li) {
-          li = document.createElement('li');
-          list.insertBefore(li, c);
-        }
-        li.append(c);
-        moved = true;
-      }
-      if (!list.firstChild) list.remove();
-    }
-    // block content that ended up inside a paragraph, heading or quote (browser edits) is lifted out after it
-    for (const blk of Array.from(r.querySelectorAll(':scope > :is(p, h1, h2, h3, h4, blockquote, pre) :is(p, h1, h2, h3, h4, ul, ol, table, blockquote, pre, hr)'))) {
-      if (!blk.isConnected) continue;
-      const host = this.topOf(blk)!;
-      if (!host || host === blk) continue;
-      host.after(blk);
-      if (!host.textContent && !host.querySelector('img')) host.remove();
-      moved = true;
-    }
-    // tables, rules and page breaks inside list items move after the list
-    for (const blk of Array.from(r.querySelectorAll(':scope :is(ul, ol) :is(table, hr)'))) {
-      const host = this.topOf(blk);
-      if (!host || host === blk) continue;
-      const li = blk.closest('li');
-      host.after(blk);
-      if (li && !li.textContent && !li.querySelector('img, ul, ol')) li.innerHTML = '<br>';
-      moved = true;
-    }
-    // paragraphs inside list items and table cells become lines of that item / cell
-    for (const p of Array.from(r.querySelectorAll(':scope :is(li, td, th) > :is(p, h1, h2, h3, h4, blockquote, pre)'))) {
-      const prev = p.previousSibling;
-      const frag = document.createDocumentFragment();
-      if (prev && !(prev.nodeType === 1 && /^(BR|UL|OL)$/.test((prev as Element).tagName)) && (prev.textContent || prev.nodeType === 1)) frag.append(document.createElement('br'));
-      while (p.firstChild) frag.append(p.firstChild);
-      if (frag.lastChild && (frag.lastChild as Element).tagName === 'BR' && p.nextSibling && !(p.nextSibling.nodeType === 1 && /^(UL|OL)$/.test((p.nextSibling as Element).tagName))) {
-        /* keep the break: separates from the next line */
-      } else if (frag.lastChild && (frag.lastChild as Element).tagName === 'BR' && frag.childNodes.length > 1) frag.lastChild.remove();
-      p.replaceWith(frag);
-      moved = true;
-    }
+    if (!r.firstChild) r.innerHTML = '<p><br></p>';
     const only = r.children.length === 1 ? r.firstElementChild : null;
     r.classList.toggle('is-empty', !!only && only.tagName === 'P' && !only.className && !only.textContent && !only.querySelector('img'));
     // wrapping moves the node holding the caret; put the caret back where it was
@@ -401,6 +337,7 @@ export class Editor {
 
   /** Records the current state before a change. */
   checkpoint(): void {
+    if (this.editing) return; // part of a bigger step
     const s = this.snapshot();
     const top = this.undoStack[this.undoStack.length - 1];
     if (top && top.html === s.html && top.page === s.page) {
@@ -469,10 +406,19 @@ export class Editor {
   }
 
   /** Runs a document change as one undo step. */
+  private editing = false;
+
+  /** Runs a change as one undo step; edits inside it join that step. */
   edit(fn: () => void): void {
     this.focus();
     this.checkpoint();
-    fn();
+    const outer = this.editing;
+    this.editing = true;
+    try {
+      fn();
+    } finally {
+      this.editing = outer;
+    }
     this.lastTypeTime = 0;
     this.changed();
   }
@@ -825,9 +771,35 @@ export class Editor {
       else if (!inCell) {
         this.insertBlocksNow(safe);
       } else if (inCell) {
-        // block content inside cells or list items is flattened into lines
-        const flat = Array.from(tmp.children).map((c) => (c.tagName === 'TABLE' || c.tagName === 'UL' || c.tagName === 'OL' ? c.textContent ?? '' : c.innerHTML)).join('<br>');
-        document.execCommand('insertHTML', false, flat);
+        const at = r.startContainer.nodeType === 1 ? (r.startContainer as Element) : r.startContainer.parentElement!;
+        const li = at.closest('li');
+        const lists = Array.from(tmp.children).every((c) => /^(UL|OL)$/.test(c.tagName));
+        if (li && lists) {
+          // list items pasted into a list become items of it
+          if (!r.collapsed) document.execCommand('delete');
+          const host = li.isConnected ? li : null;
+          const items = Array.from(tmp.children).flatMap((l) => Array.from(l.children)) as HTMLElement[];
+          if (host && items.length) {
+            host.after(...items);
+            if (!host.textContent?.replace(/\u200b/g, '') && !host.querySelector('img, ul, ol')) host.remove();
+            this.caretIn(items[items.length - 1], false);
+            return;
+          }
+        }
+        // other block content inside cells or list items is flattened into lines
+        const lines = (c: Element): string[] => {
+          if (/^(UL|OL)$/.test(c.tagName)) return Array.from(c.children).flatMap(lines);
+          if (c.tagName === 'TABLE') return Array.from((c as HTMLTableElement).rows).map((tr) => escapeText(Array.from(tr.cells).map((x) => x.textContent?.trim()).join('\t')));
+          if (c.tagName === 'HR') return [];
+          if (c.tagName === 'LI') {
+            const own = document.createElement('div');
+            for (const n of Array.from(c.childNodes)) if (!/^(UL|OL)$/.test(n.nodeName)) own.append(n.cloneNode(true));
+            return [own.innerHTML, ...Array.from(c.children).filter((x) => /^(UL|OL)$/.test(x.tagName)).flatMap(lines)];
+          }
+          return [c.innerHTML];
+        };
+        const flat = Array.from(tmp.children).flatMap(lines).join('<br>');
+        if (flat) document.execCommand('insertHTML', false, flat);
       } else document.execCommand('insertHTML', false, safe);
     });
     // insertHTML can wrap content in spans copying the surrounding style; clean those
@@ -1090,9 +1062,9 @@ export class Editor {
       document.execCommand('styleWithCSS', false, true as any);
       document.execCommand('foreColor', false, f.color);
       if (f.bg) document.execCommand('hiliteColor', false, f.bg);
+      this.setFont(f.font);
+      this.setFontSize(f.size);
     });
-    this.setFont(f.font);
-    this.setFontSize(f.size);
   }
 
   /** Headings with the page each one is on, for a table of contents. */
@@ -1214,6 +1186,7 @@ export class Editor {
   setSpacing(before: number | null, after: number | null): void {
     this.edit(() => {
       for (const b of this.selectedBlocks()) {
+        if (b.tagName === 'TD' || b.tagName === 'TH') continue; // cells have no space around them
         if (before !== null) b.style.marginTop = before + 'px';
         if (after !== null) b.style.marginBottom = after + 'px';
       }
@@ -1339,9 +1312,8 @@ export class Editor {
 
   /** Column index of a cell in the table grid (colspans counted, rowspans ignored). */
   private colIndex(cell: HTMLTableCellElement): number {
-    let i = 0;
-    for (let c = cell.previousElementSibling as HTMLTableCellElement | null; c; c = c.previousElementSibling as HTMLTableCellElement | null) i += c.colSpan || 1;
-    return i;
+    const row = tableGrid(cell.closest('table') as HTMLTableElement).find((r) => r.includes(cell));
+    return Math.max(0, row?.indexOf(cell) ?? 0);
   }
 
   tableOp(op: 'rowAbove' | 'rowBelow' | 'colLeft' | 'colRight' | 'delRow' | 'delCol' | 'delTable' | 'headerRow'): void {
@@ -1350,66 +1322,41 @@ export class Editor {
     const row = cell.parentElement as HTMLTableRowElement;
     const table = cell.closest('table') as HTMLTableElement;
     this.edit(() => {
-      const width = Math.max(...Array.from(table.rows).map((r) => Array.from(r.cells).reduce((a, c) => a + (c.colSpan || 1), 0)));
-      const newRow = () => {
-        const tr = document.createElement('tr');
-        for (let i = 0; i < width; i++) tr.append(Object.assign(document.createElement('td'), { innerHTML: '<br>' }));
-        return tr;
-      };
       const col = this.colIndex(cell);
-      const cellAt = (r: HTMLTableRowElement, c: number): HTMLTableCellElement | null => {
-        let i = 0;
-        for (const x of Array.from(r.cells)) {
-          if (c < i + (x.colSpan || 1)) return x;
-          i += x.colSpan || 1;
-        }
-        return null;
-      };
       switch (op) {
         case 'rowAbove':
-          row.before(newRow());
+          insertRow(table, row, false);
           break;
         case 'rowBelow': {
-          const tr = newRow();
-          row.after(tr);
-          this.caretIn(tr.cells[Math.min(col, tr.cells.length - 1)], true);
+          const tr = insertRow(table, row, true);
+          if (tr.cells.length) this.caretIn(tr.cells[Math.min(col, tr.cells.length - 1)], true);
           break;
         }
         case 'colLeft':
+          insertColumn(table, col);
+          break;
         case 'colRight':
-          for (const r of Array.from(table.rows)) {
-            const ref = cellAt(r, col);
-            const td = document.createElement(r.parentElement?.tagName === 'THEAD' ? 'th' : 'td');
-            td.innerHTML = '<br>';
-            if (!ref) r.append(td);
-            else if (op === 'colLeft') ref.before(td);
-            else ref.after(td);
-          }
+          insertColumn(table, col + (cell.colSpan || 1));
           break;
         case 'delRow': {
           const next = (row.nextElementSibling ?? row.previousElementSibling) as HTMLTableRowElement | null;
-          row.remove();
-          if (!table.rows.length) {
+          deleteRow(table, row);
+          if (!table.querySelector('td, th')) {
             this.removeTable(table);
             return;
           }
-          if (next?.cells[0]) this.caretIn(next.cells[Math.min(col, next.cells.length - 1)], true);
+          const to = next?.isConnected ? next.cells[Math.min(col, next.cells.length - 1)] : null;
+          this.caretIn(to ?? table.querySelector('td, th')!, true);
           break;
         }
         case 'delCol': {
-          for (const r of Array.from(table.rows)) {
-            const c = cellAt(r, col);
-            if (!c) continue;
-            if ((c.colSpan || 1) > 1) c.colSpan--;
-            else c.remove();
-          }
-          for (const r of Array.from(table.rows)) if (!r.cells.length) r.remove();
-          if (!table.rows.length || !table.querySelector('td, th')) {
+          deleteColumn(table, col);
+          const first = table.querySelector('td, th');
+          if (!first) {
             this.removeTable(table);
             return;
           }
-          const first = table.querySelector('td, th');
-          if (first) this.caretIn(first, true);
+          this.caretIn(first, true);
           break;
         }
         case 'delTable':
@@ -1595,6 +1542,7 @@ export class Editor {
     }
     let shift = 0;
     let rules = '';
+    const pushed: { el: HTMLElement; sel: string; prop: 'margin-top' | 'padding-top'; value: number; to: number }[] = [];
     let lastBottom = 0;
     for (const u of units) {
       const top = u.top + shift;
@@ -1628,17 +1576,38 @@ export class Editor {
           const prev = u.el.previousElementSibling;
           const prevMb = prev ? parseFloat(getComputedStyle(prev).marginBottom) || 0 : 0;
           const myMt = parseFloat(getComputedStyle(u.el).marginTop) || 0;
-          rules += `${u.sel}{margin-top:${Math.max(prevMb, myMt) + push}px!important}`;
+          pushed.push({ el: u.el, sel: u.sel, prop: 'margin-top', value: Math.max(prevMb, myMt) + push, to: top + push });
         } else {
           const pad = parseFloat(getComputedStyle(u.el).paddingTop) || 0;
-          rules += `${u.sel}{padding-top:${pad + push}px!important}`;
+          // a list moves by its first item: the item's own space above no longer merges with the list's
+          let first = u.el;
+          while (first.firstElementChild && /^(UL|OL|LI)$/.test(first.firstElementChild.tagName) && (first.tagName !== 'LI' || first.firstChild === first.firstElementChild)) first = first.firstElementChild as HTMLElement;
+          pushed.push({ el: first, sel: u.sel, prop: 'padding-top', value: pad + push, to: first === u.el ? top + push + pad : first.offsetTop + shift + push });
         }
         shift += push;
       }
       lastBottom = top + push + u.h;
     }
     if (pendingBreak) lastBottom = (Math.floor(lastBottom / pitch) + 1) * pitch + mt;
-    this.pageStyle.textContent = rules;
+    const apply = () => (this.pageStyle.textContent = rules + pushed.map((p) => `${p.sel}{${p.prop}:${p.value}px!important}`).join(''));
+    apply();
+    if (pushed.length) {
+      // positions above are whole pixels and margins can collapse differently once a block moves; over many
+      // pages that adds up, so measure where the moved blocks really landed and correct them
+      const hostTop = this.host.getBoundingClientRect().top;
+      let before = 0;
+      let off = false;
+      for (const p of pushed) {
+        const at = (p.el.getBoundingClientRect().top - hostTop) / this.zoom + (p.prop === 'padding-top' && p.el.matches(p.sel) ? p.value : 0);
+        const err = at - p.to;
+        if (Math.abs(err - before) > 0.1) {
+          p.value = Math.max(0, p.value - (err - before));
+          off = true;
+        }
+        before = err;
+      }
+      if (off) apply();
+    }
     const count = Math.max(1, Math.floor(Math.max(0, lastBottom + mb - 1) / pitch) + 1);
     this.pageCount = count;
     this.drawPages();
@@ -1906,9 +1875,9 @@ export class Editor {
       const items = r.collapsed ? (Array.from(list.children).filter((c) => c.tagName === 'LI') as HTMLElement[]) : lis.filter((l) => l.parentElement === list);
       if (items.length < 2) return '';
       const text = (li: HTMLElement) => Array.from(li.childNodes).filter((c) => !(c.nodeType === 1 && /^(UL|OL)$/.test((c as Element).tagName))).map((c) => c.textContent).join('');
-      const anchor = document.createComment('');
-      items[0].before(anchor);
       this.edit(() => {
+        const anchor = document.createComment(''); // inside the edit, or Undo would bring it back
+        items[0].before(anchor);
         anchor.after(...items.sort((a, b) => cmp(text(a), text(b))));
         anchor.remove();
       });
@@ -1917,9 +1886,9 @@ export class Editor {
     if (r.collapsed) return '';
     const tops = Array.from(new Set(blocks.map((b) => this.topOf(b)).filter((t): t is HTMLElement => !!t && /^(P|H[1-4]|BLOCKQUOTE|PRE)$/.test(t.tagName))));
     if (tops.length < 2) return '';
-    const anchor = document.createComment('');
-    tops[0].before(anchor);
     this.edit(() => {
+      const anchor = document.createComment('');
+      tops[0].before(anchor);
       anchor.after(...tops.sort((a, b) => cmp(a.textContent ?? '', b.textContent ?? '')));
       anchor.remove();
     });
